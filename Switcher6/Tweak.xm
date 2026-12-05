@@ -6,14 +6,13 @@
 #import <signal.h>
 
 // ============================================================================
-// Switcher6 v1.2.0 — iPhone X Home Bar Gestures + Liquid Glass Card Switcher
+// Switcher6 v1.2.1 — iPhone X Home Bar Gestures + Liquid Glass Card Switcher
 // Built for iPhone 4S (iOS 6, armv7, 512MB RAM, PowerVR SGX543):
-// - Auto-hiding translucent Home Bar (hidden when idle so it never blocks UI;
-//   fades in smoothly along the visual bottom edge in portrait & landscape!)
+// - Auto-hiding translucent Home Bar (hidden when idle; adapts to landscape)
 // - Works inside ALL apps (Portrait & Landscape) AND on Home Screen!
 // - 100% opaque creamy vImage blurred backdrop behind Switcher cards
-// - Clean borderless rounded cards (auto-rotates into Landscape for games/video)
-// - Swipe up fast -> close to Home; hold -> Switcher; swipe side -> switch app
+// - Reliable app-to-app switching via SpringBoard launchApplicationWithIdentifier
+// - Bulletproof app window transform restore via Darwin sync + token guard
 // ============================================================================
 
 static CFStringRef const kS6NotifyCaptureSnap       = CFSTR("com.solidglass.switcher6.captureSnap");
@@ -29,6 +28,7 @@ static CFStringRef const kS6NotifyShowBar           = CFSTR("com.solidglass.swit
 static CFStringRef const kS6NotifyShowBarLandR      = CFSTR("com.solidglass.switcher6.showBarLandR");
 static CFStringRef const kS6NotifyShowBarLandL      = CFSTR("com.solidglass.switcher6.showBarLandL");
 static CFStringRef const kS6NotifyHideBar           = CFSTR("com.solidglass.switcher6.hideBar");
+static CFStringRef const kS6NotifyRestoreApp        = CFSTR("com.solidglass.switcher6.restoreApp");
 
 @interface SBIcon : NSObject
 - (UIImage *)getIconImage:(int)format;
@@ -72,6 +72,7 @@ static CFStringRef const kS6NotifyHideBar           = CFSTR("com.solidglass.swit
 + (id)sharedInstance;
 - (BOOL)clickedMenuButton;
 - (void)activateApplicationAnimated:(id)app;
+- (void)activateApplicationFromSwitcher:(id)app;
 - (BOOL)_toggleSwitcher;
 - (void)activateSwitcher;
 - (UIView *)contentView;
@@ -88,6 +89,7 @@ static CFStringRef const kS6NotifyHideBar           = CFSTR("com.solidglass.swit
 @interface SpringBoard : UIApplication
 - (SBApplication *)_accessibilityFrontMostApplication;
 - (UIInterfaceOrientation)activeInterfaceOrientation;
+- (BOOL)launchApplicationWithIdentifier:(NSString *)identifier suspended:(BOOL)suspended;
 - (void)handleMenuDoubleTap;
 - (void)applicationDidFinishLaunching:(id)application;
 @end
@@ -179,17 +181,45 @@ static void S6GoToHomeScreen(void) {
     }
 }
 
+static void S6PostDarwin(CFStringRef name) {
+    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), name, NULL, NULL, TRUE);
+}
+
 static void S6ActivateApplication(SBApplication *app) {
     if (!app) return;
-    Class uiCls = NSClassFromString(@"SBUIController");
-    if (uiCls && [uiCls respondsToSelector:@selector(sharedInstance)]) {
-        SBUIController *uic = [uiCls sharedInstance];
-        if (uic && [uic respondsToSelector:@selector(activateApplicationAnimated:)]) {
-            gSwitcherLaunchingApp = YES;
-            [uic activateApplicationAnimated:app];
-            gSwitcherLaunchingApp = NO;
+    NSString *bid = [app respondsToSelector:@selector(displayIdentifier)] ? [app displayIdentifier] : nil;
+    SBApplication *front = S6FrontMostApplication();
+    UIApplication *sbApp = [UIApplication sharedApplication];
+
+    gSwitcherLaunchingApp = YES;
+    if (front != nil) {
+        BOOL launched = NO;
+        if (bid.length > 0 && sbApp && [sbApp respondsToSelector:@selector(launchApplicationWithIdentifier:suspended:)]) {
+            launched = [(SpringBoard *)sbApp launchApplicationWithIdentifier:bid suspended:NO];
+        }
+        if (!launched) {
+            Class uiCls = NSClassFromString(@"SBUIController");
+            if (uiCls && [uiCls respondsToSelector:@selector(sharedInstance)]) {
+                SBUIController *uic = [uiCls sharedInstance];
+                if (uic && [uic respondsToSelector:@selector(activateApplicationFromSwitcher:)]) {
+                    [uic activateApplicationFromSwitcher:app];
+                } else if (uic && [uic respondsToSelector:@selector(activateApplicationAnimated:)]) {
+                    [uic activateApplicationAnimated:app];
+                }
+            }
+        }
+    } else {
+        Class uiCls = NSClassFromString(@"SBUIController");
+        if (uiCls && [uiCls respondsToSelector:@selector(sharedInstance)]) {
+            SBUIController *uic = [uiCls sharedInstance];
+            if (uic && [uic respondsToSelector:@selector(activateApplicationAnimated:)]) {
+                [uic activateApplicationAnimated:app];
+            } else if (bid.length > 0 && sbApp && [sbApp respondsToSelector:@selector(launchApplicationWithIdentifier:suspended:)]) {
+                [(SpringBoard *)sbApp launchApplicationWithIdentifier:bid suspended:NO];
+            }
         }
     }
+    gSwitcherLaunchingApp = NO;
 }
 
 static void S6KillBundleIdentifier(NSString *bundleID) {
@@ -1097,6 +1127,11 @@ static UIImage *S6BlurredSpringBoardBackdrop(void) {
 
     SBApplication *targetApp = isSameFront ? nil : S6ApplicationForBundleID(targetID);
 
+    // Start switching app underneath immediately so target app is already live as card zooms out!
+    if (targetApp) {
+        S6ActivateApplication(targetApp);
+    }
+
     // Zoom selected card smoothly toward full screen
     [UIView animateWithDuration:0.18
                           delay:0.0
@@ -1112,9 +1147,6 @@ static UIImage *S6BlurredSpringBoardBackdrop(void) {
         }
     } completion:^(BOOL finished) {
         self.backdropImageView.image = nil;
-        if (targetApp) {
-            S6ActivateApplication(targetApp);
-        }
         if (self.onDidDismiss) {
             void (^cb)(void) = self.onDidDismiss;
             self.onDidDismiss = nil;
@@ -1544,6 +1576,7 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
 - (void)handleRemoteGoHome {
     if (S6IsDeviceLocked()) return;
     [self hideHomeBarAnimated:NO];
+    S6PostDarwin(kS6NotifyRestoreApp);
     if (self.switcherView) {
         [self dismissSwitcherToHome:YES animated:YES];
         return;
@@ -1566,6 +1599,7 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
 
 - (void)handleRemoteSwitchRelative:(NSInteger)delta {
     if (S6IsDeviceLocked() || self.switcherView != nil) return;
+    S6PostDarwin(kS6NotifyRestoreApp);
     NSArray *ids = S6RecentBundleIdentifiers();
     if (ids.count < 2) return;
 
@@ -2041,6 +2075,7 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
     sv.onDidDismiss = ^{
         S6Manager *ss = weakSelf;
         if (!ss) return;
+        S6PostDarwin(kS6NotifyRestoreApp);
         [ss.switcherView removeFromSuperview];
         ss.switcherView = nil;
         [ss clearDragViews];
@@ -2058,6 +2093,10 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
         [self.overlayWindow addSubview:sv];
     }
     [sv presentAnimated:animated fromScaleCard:liveCard];
+    // Once opaque Switcher covers the screen, tell foreground app to silently restore its window transform!
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.22 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        S6PostDarwin(kS6NotifyRestoreApp);
+    });
 }
 
 - (void)dismissSwitcherToHome:(BOOL)goHome animated:(BOOL)animated {
@@ -2193,10 +2232,6 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
 // sendEvent:, animates live app window at 60 FPS, and signals SpringBoard
 // via sandbox-safe Darwin notifications (zero dead tap zone for tab bars!).
 // ============================================================================
-static void S6PostDarwin(CFStringRef name) {
-    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), name, NULL, NULL, TRUE);
-}
-
 static void S6PostCaptureForOrientation(UIInterfaceOrientation orient) {
     if (orient == UIInterfaceOrientationLandscapeRight) {
         S6PostDarwin(kS6NotifyCaptureSnapLandR);
@@ -2245,12 +2280,30 @@ static void S6PostOpenSwitcherForOrientation(UIInterfaceOrientation orient) {
 @property (nonatomic, assign) CGAffineTransform savedTransform;
 @property (nonatomic, assign) BOOL savedClips;
 @property (nonatomic, assign) CGFloat savedCornerRadius;
+@property (nonatomic, assign) NSUInteger gestureToken;
 + (S6AppGestureController *)shared;
 - (BOOL)handleEvent:(UIEvent *)event;
 - (void)restoreWindowAnimated:(BOOL)animated;
 @end
 
 static S6AppGestureController *gAppGestureCtrl = nil;
+
+static void S6AppRestoreDarwinCallback(CFNotificationCenterRef center,
+                                       void *observer,
+                                       CFStringRef name,
+                                       const void *object,
+                                       CFDictionaryRef userInfo) {
+    void (^work)(void) = ^{
+        if (gAppGestureCtrl) {
+            [gAppGestureCtrl restoreWindowAnimated:NO];
+        }
+    };
+    if ([NSThread isMainThread]) {
+        work();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), work);
+    }
+}
 
 @implementation S6AppGestureController
 
@@ -2265,6 +2318,12 @@ static S6AppGestureController *gAppGestureCtrl = nil;
                                                  selector:@selector(onAppWillResignOrBg)
                                                      name:UIApplicationDidEnterBackgroundNotification
                                                    object:nil];
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
+                                        (__bridge const void *)gAppGestureCtrl,
+                                        S6AppRestoreDarwinCallback,
+                                        kS6NotifyRestoreApp,
+                                        NULL,
+                                        CFNotificationSuspensionBehaviorDeliverImmediately);
     }
     return gAppGestureCtrl;
 }
@@ -2329,10 +2388,11 @@ static S6AppGestureController *gAppGestureCtrl = nil;
 }
 
 - (void)scheduleSilentRestore {
+    NSUInteger tok = self.gestureToken;
     __weak S6AppGestureController *weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.32 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.26 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         S6AppGestureController *ss = weakSelf;
-        if (ss && !ss.tracking) {
+        if (ss && ss.gestureToken == tok) {
             [ss restoreWindowAnimated:NO];
         }
     });
@@ -2397,6 +2457,7 @@ static S6AppGestureController *gAppGestureCtrl = nil;
             [self restoreWindowAnimated:NO];
         }
 
+        self.gestureToken = self.gestureToken + 1;
         self.tracking = YES;
         self.committed = NO;
         self.holdFired = NO;
@@ -2514,6 +2575,7 @@ static S6AppGestureController *gAppGestureCtrl = nil;
         }
         S6PostDarwin(kS6NotifyHideBar);
         if (wasHoldFired) {
+            [self restoreWindowAnimated:NO];
             return YES;
         }
         if (t.phase == UITouchPhaseCancelled) {
