@@ -6,7 +6,7 @@
 #import <signal.h>
 
 // ============================================================================
-// Switcher6 v1.3.0 — 60 FPS Fluid iPhone X Gestures + Card App Switcher
+// Switcher6 v1.3.1 — 60 FPS Fluid iPhone X Gestures + Card App Switcher
 // Built for iPhone 4S (iOS 6, armv7, 512MB RAM, PowerVR SGX543):
 // - Clean in-app UIWindow snapshots (never captures AssistiveTouch menu/dot!)
 // - GPU-rasterized live in-app drag (1x texture bake -> locked 60 FPS on SGX543!)
@@ -210,6 +210,9 @@ static NSArray *S6RecentBundleIdentifiers(void) {
 }
 
 static void S6GoToHomeScreen(void) {
+    // CRITICAL on iOS 6: only invoke clickedMenuButton if an app is actually foreground;
+    // calling it while already on Home Screen Page 1 jumps to Spotlight Search!
+    if (S6FrontMostApplication() == nil) return;
     Class uiCls = NSClassFromString(@"SBUIController");
     if (uiCls && [uiCls respondsToSelector:@selector(sharedInstance)]) {
         SBUIController *uic = [uiCls sharedInstance];
@@ -1198,7 +1201,9 @@ static void S6FluidAnimate(NSTimeInterval duration,
     self.isClosing = YES;
     self.userInteractionEnabled = NO;
 
-    BOOL needGoHome = (goHome || self.frontAppWasKilled) && (self.initialFrontBundleID.length > 0);
+    // If front app was killed, SpringBoard already returns to Home automatically;
+    // calling clickedMenuButton again on Home Page 1 would trigger iOS 6 Spotlight Search!
+    BOOL needGoHome = (goHome && !self.frontAppWasKilled) && (self.initialFrontBundleID.length > 0);
     if (needGoHome) {
         S6GoToHomeScreen();
     }
@@ -1395,7 +1400,9 @@ static void S6FluidAnimate(NSTimeInterval duration,
         } completion:nil];
     }
 
-    if (self.initialFrontBundleID.length > 0) {
+    // Only call S6GoToHomeScreen if the frontmost app wasn't already killed above
+    // (killing the frontmost app already exits to Home; extra clickedMenuButton opens Spotlight!)
+    if (self.initialFrontBundleID.length > 0 && !self.frontAppWasKilled) {
         S6GoToHomeScreen();
     }
 
@@ -2493,9 +2500,11 @@ static void S6PostOpenSwitcherForOrientation(UIInterfaceOrientation orient) {
 @property (nonatomic, assign) UIInterfaceOrientation dragOrientation;
 @property (nonatomic, assign) CGPoint startPoint;
 @property (nonatomic, assign) CGPoint lastPoint;
+@property (nonatomic, assign) NSTimeInterval startTimestamp;
 @property (nonatomic, assign) NSTimeInterval lastTimestamp;
 @property (nonatomic, assign) CGFloat velX;
 @property (nonatomic, assign) CGFloat velY;
+@property (nonatomic, assign) CGFloat peakVelY;
 @property (nonatomic, strong) UITouch *trackedTouch;
 @property (nonatomic, strong) NSTimer *holdTimer;
 @property (nonatomic, weak) UIWindow *transformedWindow;
@@ -2775,15 +2784,16 @@ static void S6AppRestoreDarwinCallback(CFNotificationCenterRef center,
 
         UIWindow *tw = t.window;
         if (!tw || tw.windowLevel >= UIWindowLevelStatusBar) return NO;
-        CGRect wb = tw.bounds;
-        if (wb.size.height < 200.0f || wb.size.width < 200.0f) return NO;
+        CGSize screenSize = [UIScreen mainScreen].bounds.size;
+        if (screenSize.height < 200.0f || screenSize.width < 200.0f) return NO;
 
         UIInterfaceOrientation orient = [UIApplication sharedApplication].statusBarOrientation;
-        CGPoint rawLoc = [t locationInView:tw];
+        // Always use fixed screen coordinates (locationInView:nil) so transforming keyWindow never distorts dy/velY!
+        CGPoint rawLoc = [t locationInView:nil];
         CGSize visSize = CGSizeZero;
-        CGPoint visLoc = S6VisualPointFromPortraitPoint(rawLoc, wb.size, orient, &visSize);
+        CGPoint visLoc = S6VisualPointFromPortraitPoint(rawLoc, screenSize, orient, &visSize);
 
-        CGFloat edgeBand = UIInterfaceOrientationIsLandscape(orient) ? 26.0f : 24.0f;
+        CGFloat edgeBand = UIInterfaceOrientationIsLandscape(orient) ? 28.0f : 26.0f;
         CGFloat sideMargin = UIInterfaceOrientationIsLandscape(orient) ? 32.0f : 24.0f;
         if (visLoc.y < visSize.height - edgeBand) return NO;
         if (visLoc.x < sideMargin || visLoc.x > visSize.width - sideMargin) return NO;
@@ -2801,9 +2811,11 @@ static void S6AppRestoreDarwinCallback(CFNotificationCenterRef center,
         self.trackedTouch = t;
         self.startPoint = visLoc;
         self.lastPoint = visLoc;
+        self.startTimestamp = t.timestamp;
         self.lastTimestamp = t.timestamp;
         self.velX = 0.0f;
         self.velY = 0.0f;
+        self.peakVelY = 0.0f;
         // Let Began reach app so normal taps near bottom still work with 0ms overhead!
         return NO;
     }
@@ -2813,29 +2825,34 @@ static void S6AppRestoreDarwinCallback(CFNotificationCenterRef center,
         return self.committed;
     }
 
-    UIWindow *tw = t.window;
-    CGSize winSize = tw ? tw.bounds.size : [UIScreen mainScreen].bounds.size;
-    CGPoint rawLoc = tw ? [t locationInView:tw] : [t locationInView:nil];
-    CGPoint visLoc = S6VisualPointFromPortraitPoint(rawLoc, winSize, self.dragOrientation, NULL);
+    CGSize screenSize = [UIScreen mainScreen].bounds.size;
+    CGPoint rawLoc = [t locationInView:nil];
+    CGPoint visLoc = S6VisualPointFromPortraitPoint(rawLoc, screenSize, self.dragOrientation, NULL);
 
     CGFloat dx = visLoc.x - self.startPoint.x;
     CGFloat dy = self.startPoint.y - visLoc.y; // positive = dragging visual UP
     NSTimeInterval dt = t.timestamp - self.lastTimestamp;
-    if (dt > 0.001) {
-        CGFloat instVx = (CGFloat)((visLoc.x - self.lastPoint.x) / dt);
-        CGFloat instVy = (CGFloat)((self.lastPoint.y - visLoc.y) / dt); // positive = visual UP
-        self.velX = self.velX * 0.35f + instVx * 0.65f;
-        self.velY = self.velY * 0.35f + instVy * 0.65f;
-        self.lastPoint = visLoc;
-        self.lastTimestamp = t.timestamp;
+    // Only update instantaneous velocity on actual finger movement (never let stationary Ended zero out velY!)
+    if (t.phase == UITouchPhaseMoved && dt > 0.001) {
+        CGFloat stepDx = visLoc.x - self.lastPoint.x;
+        CGFloat stepDy = self.lastPoint.y - visLoc.y;
+        if (fabsf((float)stepDx) > 0.25f || fabsf((float)stepDy) > 0.25f) {
+            CGFloat instVx = (CGFloat)(stepDx / dt);
+            CGFloat instVy = (CGFloat)(stepDy / dt); // positive = visual UP
+            self.velX = self.velX * 0.35f + instVx * 0.65f;
+            self.velY = self.velY * 0.35f + instVy * 0.65f;
+            if (self.velY > self.peakVelY) self.peakVelY = self.velY;
+            self.lastPoint = visLoc;
+            self.lastTimestamp = t.timestamp;
+        }
     }
 
     if (t.phase == UITouchPhaseMoved) {
         if (!self.committed) {
             CGFloat absX = fabsf((float)dx);
-            if (dy >= 16.0f || (absX >= 20.0f && absX > fabsf((float)dy) * 1.25f)) {
+            if (dy >= 14.0f || (absX >= 20.0f && absX > fabsf((float)dy) * 1.25f)) {
                 self.committed = YES;
-                self.dragMode = (dy >= 16.0f && dy >= absX * 0.85f) ? S6DragModeVertical : S6DragModeHorizontal;
+                self.dragMode = (dy >= 14.0f && dy >= absX * 0.85f) ? S6DragModeVertical : S6DragModeHorizontal;
                 // Capture clean UIWindow snapshot synchronously BEFORE shrinking (zero black border, zero AssistiveTouch!)
                 if (!S6WriteCleanAppSnapshot(self.dragOrientation)) {
                     S6PostCaptureForOrientation(self.dragOrientation);
@@ -2899,6 +2916,9 @@ static void S6AppRestoreDarwinCallback(CFNotificationCenterRef center,
         UIInterfaceOrientation orient = self.dragOrientation;
         CGFloat finalVx = self.velX;
         CGFloat finalVy = self.velY;
+        CGFloat peakVy = self.peakVelY;
+        NSTimeInterval totalDt = MAX(0.01, t.timestamp - self.startTimestamp);
+        CGFloat avgVy = (CGFloat)(dy / totalDt);
 
         self.tracking = NO;
         self.committed = NO;
@@ -2907,6 +2927,15 @@ static void S6AppRestoreDarwinCallback(CFNotificationCenterRef center,
         self.dragMode = S6DragModeUndecided;
 
         if (!wasCommitted) {
+            // Catch ultra-fast flick up that jumped straight from Began -> Ended!
+            if (t.phase == UITouchPhaseEnded && dy >= 30.0f && dy > fabsf((float)dx) * 1.15f && avgVy >= 220.0f) {
+                if (!S6WriteCleanAppSnapshot(orient)) {
+                    S6PostCaptureForOrientation(orient);
+                }
+                [self cancelAppTouch:t event:event];
+                S6PostDarwin(kS6NotifyGoHome);
+                return YES;
+            }
             return NO; // Normal tap -> let app handle it
         }
         S6PostDarwin(kS6NotifyHideBar);
@@ -2921,20 +2950,22 @@ static void S6AppRestoreDarwinCallback(CFNotificationCenterRef center,
 
         BOOL isLand = UIInterfaceOrientationIsLandscape(orient);
         if (mode == S6DragModeHorizontal) {
-            if (dx >= 48.0f || finalVx >= 320.0f) {
+            if (dx >= 48.0f || finalVx >= 300.0f) {
                 S6PostDarwin(kS6NotifySwitchPrev);
                 [self scheduleSilentRestore];
-            } else if (dx <= -48.0f || finalVx <= -320.0f) {
+            } else if (dx <= -48.0f || finalVx <= -300.0f) {
                 S6PostDarwin(kS6NotifySwitchNext);
                 [self scheduleSilentRestore];
             } else {
                 [self restoreWindowAnimated:YES];
             }
         } else {
-            // Swipe up & release -> Go Home (never pops up Switcher on a normal swipe!)
+            // Snappy effortless flick-up to Go Home (never distorted by shrinking window coordinates!)
             // Switcher only opens when you intentionally drag up & pause still (~0.30s) or double-tap Home.
-            CGFloat homeDist = isLand ? 50.0f : 64.0f;
-            if ((finalVy > 240.0f && dy >= 30.0f) || (dy >= homeDist && finalVy >= -120.0f)) {
+            CGFloat homeDist = isLand ? 42.0f : 50.0f;
+            BOOL fastFlickUp = (dy >= 24.0f) && (finalVy > 180.0f || peakVy > 260.0f || avgVy > 220.0f);
+            BOOL pulledHigh = (dy >= homeDist && finalVy >= -120.0f);
+            if (fastFlickUp || pulledHigh) {
                 S6PostDarwin(kS6NotifyGoHome);
                 [self scheduleSilentRestore];
             } else {
