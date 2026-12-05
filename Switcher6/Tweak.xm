@@ -6,24 +6,29 @@
 #import <signal.h>
 
 // ============================================================================
-// Switcher6 v1.1.1 — iPhone X Home Bar Gestures + Liquid Glass Card Switcher
+// Switcher6 v1.2.0 — iPhone X Home Bar Gestures + Liquid Glass Card Switcher
 // Built for iPhone 4S (iOS 6, armv7, 512MB RAM, PowerVR SGX543):
 // - Auto-hiding translucent Home Bar (hidden when idle so it never blocks UI;
-//   fades in smoothly only while swiping the bottom edge!)
-// - Works inside ALL apps (UIKit sendEvent: + Darwin IPC) AND on Home Screen!
-// - Swipe up fast from bottom edge -> interactive shrink & close to Home
-// - Swipe up & pause (or double-click Home) -> clean borderless Card Switcher
-// - Swipe left/right on bottom edge -> quick switch between recent apps
-// - Swipe card up -> kill app; Clear All glass pill -> close all apps cleanly
+//   fades in smoothly along the visual bottom edge in portrait & landscape!)
+// - Works inside ALL apps (Portrait & Landscape) AND on Home Screen!
+// - 100% opaque creamy vImage blurred backdrop behind Switcher cards
+// - Clean borderless rounded cards (auto-rotates into Landscape for games/video)
+// - Swipe up fast -> close to Home; hold -> Switcher; swipe side -> switch app
 // ============================================================================
 
-static CFStringRef const kS6NotifyCaptureSnap  = CFSTR("com.solidglass.switcher6.captureSnap");
-static CFStringRef const kS6NotifyGoHome       = CFSTR("com.solidglass.switcher6.goHome");
-static CFStringRef const kS6NotifyOpenSwitcher = CFSTR("com.solidglass.switcher6.openSwitcher");
-static CFStringRef const kS6NotifySwitchPrev   = CFSTR("com.solidglass.switcher6.switchPrev");
-static CFStringRef const kS6NotifySwitchNext   = CFSTR("com.solidglass.switcher6.switchNext");
-static CFStringRef const kS6NotifyShowBar      = CFSTR("com.solidglass.switcher6.showBar");
-static CFStringRef const kS6NotifyHideBar      = CFSTR("com.solidglass.switcher6.hideBar");
+static CFStringRef const kS6NotifyCaptureSnap       = CFSTR("com.solidglass.switcher6.captureSnap");
+static CFStringRef const kS6NotifyCaptureSnapLandR  = CFSTR("com.solidglass.switcher6.captureSnapLandR");
+static CFStringRef const kS6NotifyCaptureSnapLandL  = CFSTR("com.solidglass.switcher6.captureSnapLandL");
+static CFStringRef const kS6NotifyGoHome            = CFSTR("com.solidglass.switcher6.goHome");
+static CFStringRef const kS6NotifyOpenSwitcher      = CFSTR("com.solidglass.switcher6.openSwitcher");
+static CFStringRef const kS6NotifyOpenSwitcherLandR = CFSTR("com.solidglass.switcher6.openSwitcherLandR");
+static CFStringRef const kS6NotifyOpenSwitcherLandL = CFSTR("com.solidglass.switcher6.openSwitcherLandL");
+static CFStringRef const kS6NotifySwitchPrev        = CFSTR("com.solidglass.switcher6.switchPrev");
+static CFStringRef const kS6NotifySwitchNext        = CFSTR("com.solidglass.switcher6.switchNext");
+static CFStringRef const kS6NotifyShowBar           = CFSTR("com.solidglass.switcher6.showBar");
+static CFStringRef const kS6NotifyShowBarLandR      = CFSTR("com.solidglass.switcher6.showBarLandR");
+static CFStringRef const kS6NotifyShowBarLandL      = CFSTR("com.solidglass.switcher6.showBarLandL");
+static CFStringRef const kS6NotifyHideBar           = CFSTR("com.solidglass.switcher6.hideBar");
 
 @interface SBIcon : NSObject
 - (UIImage *)getIconImage:(int)format;
@@ -82,6 +87,7 @@ static CFStringRef const kS6NotifyHideBar      = CFSTR("com.solidglass.switcher6
 
 @interface SpringBoard : UIApplication
 - (SBApplication *)_accessibilityFrontMostApplication;
+- (UIInterfaceOrientation)activeInterfaceOrientation;
 - (void)handleMenuDoubleTap;
 - (void)applicationDidFinishLaunching:(id)application;
 @end
@@ -271,10 +277,83 @@ static UIImage *S6IconForBundleID(NSString *bundleID) {
 static NSMutableDictionary *gSnapshotCache = nil;
 static NSMutableArray *gSnapshotOrder = nil;
 
+static UIInterfaceOrientation S6CurrentSpringBoardOrientation(void) {
+    UIApplication *app = [UIApplication sharedApplication];
+    if (app && [app respondsToSelector:@selector(activeInterfaceOrientation)]) {
+        UIInterfaceOrientation o = [(SpringBoard *)app activeInterfaceOrientation];
+        if (o == UIInterfaceOrientationPortrait ||
+            o == UIInterfaceOrientationPortraitUpsideDown ||
+            o == UIInterfaceOrientationLandscapeLeft ||
+            o == UIInterfaceOrientationLandscapeRight) {
+            return o;
+        }
+    }
+    if (app) {
+        return [app statusBarOrientation];
+    }
+    return UIInterfaceOrientationPortrait;
+}
+
+static CGPoint S6VisualPointFromPortraitPoint(CGPoint pt, CGSize portraitSize, UIInterfaceOrientation orient, CGSize *outVisSize) {
+    CGFloat w = portraitSize.width;
+    CGFloat h = portraitSize.height;
+    if (orient == UIInterfaceOrientationLandscapeRight) {
+        if (outVisSize) *outVisSize = CGSizeMake(h, w);
+        return CGPointMake(pt.y, w - pt.x);
+    } else if (orient == UIInterfaceOrientationLandscapeLeft) {
+        if (outVisSize) *outVisSize = CGSizeMake(h, w);
+        return CGPointMake(h - pt.y, pt.x);
+    } else if (orient == UIInterfaceOrientationPortraitUpsideDown) {
+        if (outVisSize) *outVisSize = CGSizeMake(w, h);
+        return CGPointMake(w - pt.x, h - pt.y);
+    }
+    if (outVisSize) *outVisSize = CGSizeMake(w, h);
+    return pt;
+}
+
+static CGPoint S6PortraitDeltaFromVisualDelta(CGFloat vx, CGFloat vy, UIInterfaceOrientation orient) {
+    if (orient == UIInterfaceOrientationLandscapeRight) {
+        return CGPointMake(-vy, vx);
+    } else if (orient == UIInterfaceOrientationLandscapeLeft) {
+        return CGPointMake(vy, -vx);
+    } else if (orient == UIInterfaceOrientationPortraitUpsideDown) {
+        return CGPointMake(-vx, -vy);
+    }
+    return CGPointMake(vx, vy);
+}
+
 static UIImage *S6DownscaleImage(UIImage *img, CGSize targetPts, CGFloat scale) {
     if (!img) return nil;
     UIGraphicsBeginImageContextWithOptions(targetPts, YES, scale);
     [img drawInRect:CGRectMake(0.0f, 0.0f, targetPts.width, targetPts.height)];
+    UIImage *out = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return out;
+}
+
+// Rotates raw portrait _UICreateScreenUIImage() upright for Landscape apps
+static UIImage *S6OrientedDownscaleImage(UIImage *img, UIInterfaceOrientation orient, CGFloat scale) {
+    if (!img) return nil;
+    if (!UIInterfaceOrientationIsLandscape(orient) && orient != UIInterfaceOrientationPortraitUpsideDown) {
+        return S6DownscaleImage(img, CGSizeMake(204.0f, 306.0f), scale);
+    }
+    BOOL isLand = UIInterfaceOrientationIsLandscape(orient);
+    CGSize outSize = isLand ? CGSizeMake(270.0f, 180.0f) : CGSizeMake(204.0f, 306.0f);
+    UIGraphicsBeginImageContextWithOptions(outSize, YES, scale);
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (ctx) {
+        CGContextTranslateCTM(ctx, outSize.width * 0.5f, outSize.height * 0.5f);
+        if (orient == UIInterfaceOrientationLandscapeRight) {
+            CGContextRotateCTM(ctx, -(CGFloat)M_PI_2);
+            [img drawInRect:CGRectMake(-outSize.height * 0.5f, -outSize.width * 0.5f, outSize.height, outSize.width)];
+        } else if (orient == UIInterfaceOrientationLandscapeLeft) {
+            CGContextRotateCTM(ctx, (CGFloat)M_PI_2);
+            [img drawInRect:CGRectMake(-outSize.height * 0.5f, -outSize.width * 0.5f, outSize.height, outSize.width)];
+        } else {
+            CGContextRotateCTM(ctx, (CGFloat)M_PI);
+            [img drawInRect:CGRectMake(-outSize.width * 0.5f, -outSize.height * 0.5f, outSize.width, outSize.height)];
+        }
+    }
     UIImage *out = UIGraphicsGetImageFromCurrentImageContext();
     UIGraphicsEndImageContext();
     return out;
@@ -380,10 +459,11 @@ static UIImage *S6SnapshotForBundleID(NSString *bundleID) {
     return disk;
 }
 
-static UIImage *S6BlurredImageFromImage(UIImage *sourceImg, CGSize screenSize) {
+static UIImage *S6BlurredImageFromImage(UIImage *sourceImg, CGSize targetSize) {
     if (!sourceImg) return nil;
-    size_t width = 64;
-    size_t height = (size_t)MAX(64.0f, floorf((float)(64.0f * (screenSize.height / MAX(1.0f, screenSize.width)))));
+    BOOL isLand = (targetSize.width > targetSize.height);
+    size_t width = isLand ? 96 : 64;
+    size_t height = isLand ? 64 : (size_t)MAX(64.0f, floorf((float)(64.0f * (targetSize.height / MAX(1.0f, targetSize.width)))));
     size_t bytesPerRow = width * 4;
     size_t bufSize = bytesPerRow * height;
 
@@ -397,7 +477,7 @@ static UIImage *S6BlurredImageFromImage(UIImage *sourceImg, CGSize screenSize) {
 
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     CGContextRef ctx = CGBitmapContextCreate(inBuf, width, height, 8, bytesPerRow, cs,
-                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+                                             kCGImageAlphaNoneSkipLast | kCGBitmapByteOrder32Big);
     if (!ctx) {
         CGColorSpaceRelease(cs);
         free(inBuf);
@@ -405,17 +485,21 @@ static UIImage *S6BlurredImageFromImage(UIImage *sourceImg, CGSize screenSize) {
         return nil;
     }
 
+    // Solid opaque base so unblurred app pixels can NEVER bleed through
+    CGContextSetRGBFillColor(ctx, 0.08f, 0.09f, 0.12f, 1.0f);
+    CGContextFillRect(ctx, CGRectMake(0.0f, 0.0f, (CGFloat)width, (CGFloat)height));
     CGContextDrawImage(ctx, CGRectMake(0.0f, 0.0f, (CGFloat)width, (CGFloat)height), sourceImg.CGImage);
     CGContextRelease(ctx);
 
     vImage_Buffer src = { inBuf, height, width, bytesPerRow };
     vImage_Buffer dst = { outBuf, height, width, bytesPerRow };
-    uint32_t kernel = 11;
+    uint32_t kernel = 15;
     vImageBoxConvolve_ARGB8888(&src, &dst, NULL, 0, 0, kernel, kernel, NULL, kvImageEdgeExtend);
     vImageBoxConvolve_ARGB8888(&dst, &src, NULL, 0, 0, kernel, kernel, NULL, kvImageEdgeExtend);
 
+    // Output 100% opaque image (kCGImageAlphaNoneSkipLast)
     CGContextRef outCtx = CGBitmapContextCreate(inBuf, width, height, 8, bytesPerRow, cs,
-                                                kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+                                                kCGImageAlphaNoneSkipLast | kCGBitmapByteOrder32Big);
     UIImage *result = nil;
     if (outCtx) {
         CGImageRef imgRef = CGBitmapContextCreateImage(outCtx);
@@ -465,7 +549,7 @@ static UIImage *S6BlurredSpringBoardBackdrop(void) {
 
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     CGContextRef ctx = CGBitmapContextCreate(inBuf, width, height, 8, bytesPerRow, cs,
-                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+                                             kCGImageAlphaNoneSkipLast | kCGBitmapByteOrder32Big);
     if (!ctx) {
         CGColorSpaceRelease(cs);
         free(inBuf);
@@ -473,6 +557,8 @@ static UIImage *S6BlurredSpringBoardBackdrop(void) {
         return nil;
     }
 
+    CGContextSetRGBFillColor(ctx, 0.08f, 0.09f, 0.12f, 1.0f);
+    CGContextFillRect(ctx, CGRectMake(0.0f, 0.0f, (CGFloat)width, (CGFloat)height));
     CGContextTranslateCTM(ctx, 0.0f, (CGFloat)height);
     CGContextScaleCTM(ctx, (CGFloat)width / srcSize.width, -((CGFloat)height / srcSize.height));
     [sourceView.layer renderInContext:ctx];
@@ -480,12 +566,12 @@ static UIImage *S6BlurredSpringBoardBackdrop(void) {
 
     vImage_Buffer src = { inBuf, height, width, bytesPerRow };
     vImage_Buffer dst = { outBuf, height, width, bytesPerRow };
-    uint32_t kernel = 11;
+    uint32_t kernel = 15;
     vImageBoxConvolve_ARGB8888(&src, &dst, NULL, 0, 0, kernel, kernel, NULL, kvImageEdgeExtend);
     vImageBoxConvolve_ARGB8888(&dst, &src, NULL, 0, 0, kernel, kernel, NULL, kvImageEdgeExtend);
 
     CGContextRef outCtx = CGBitmapContextCreate(inBuf, width, height, 8, bytesPerRow, cs,
-                                                kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+                                                kCGImageAlphaNoneSkipLast | kCGBitmapByteOrder32Big);
     UIImage *result = nil;
     if (outCtx) {
         CGImageRef imgRef = CGBitmapContextCreateImage(outCtx);
@@ -537,9 +623,10 @@ static UIImage *S6BlurredSpringBoardBackdrop(void) {
 
         CGFloat w = frame.size.width;
         CGFloat h = frame.size.height;
-        CGFloat headerH = 32.0f;
+        BOOL isLandscapeCard = (w > h);
+        CGFloat headerH = isLandscapeCard ? 28.0f : 32.0f;
         CGFloat cardH = h - headerH;
-        CGFloat radius = 22.0f;
+        CGFloat radius = isLandscapeCard ? 18.0f : 22.0f;
 
         SBApplication *app = S6ApplicationForBundleID(bundleID);
         NSString *name = (app && [app respondsToSelector:@selector(displayName)]) ? [app displayName] : bundleID;
@@ -662,7 +749,8 @@ static UIImage *S6BlurredSpringBoardBackdrop(void) {
         CGFloat fade = 1.0f - MIN(0.75f, MAX(0.0f, (-ty - 40.0f) / 180.0f));
         self.alpha = fade;
     } else if (pan.state == UIGestureRecognizerStateEnded || pan.state == UIGestureRecognizerStateCancelled) {
-        BOOL shouldKill = (pan.state == UIGestureRecognizerStateEnded) && (tr.y < -82.0f || vel.y < -420.0f);
+        CGFloat killThresh = (self.bounds.size.width > self.bounds.size.height) ? -58.0f : -82.0f;
+        BOOL shouldKill = (pan.state == UIGestureRecognizerStateEnded) && (tr.y < killThresh || vel.y < -420.0f);
         if (shouldKill) {
             self.isBeingKilled = YES;
             if (self.delegate && [self.delegate respondsToSelector:@selector(cardViewSwipedToKill:)]) {
@@ -727,26 +815,40 @@ static UIImage *S6BlurredSpringBoardBackdrop(void) {
 
         CGFloat w = frame.size.width;
         CGFloat h = frame.size.height;
+        BOOL isLandscape = (w > h);
 
-        // 1. Blurred Backdrop + Frosted Veil
+        // 1. 100% Opaque Blurred Backdrop + Frosted Veil (zero sharp app bleed-through!)
         self.backdropImageView = [[UIImageView alloc] initWithFrame:self.bounds];
+        self.backdropImageView.opaque = YES;
+        self.backdropImageView.backgroundColor = [UIColor colorWithRed:0.08f green:0.09f blue:0.12f alpha:1.0f];
         self.backdropImageView.contentMode = UIViewContentModeScaleAspectFill;
+        self.backdropImageView.clipsToBounds = YES;
         self.backdropImageView.image = backdrop;
         [self addSubview:self.backdropImageView];
 
         self.backdropVeilView = [[UIView alloc] initWithFrame:self.bounds];
-        self.backdropVeilView.backgroundColor = [UIColor colorWithWhite:0.0f alpha:0.36f];
+        self.backdropVeilView.backgroundColor = [UIColor colorWithWhite:0.0f alpha:0.28f];
         self.backdropVeilView.userInteractionEnabled = NO;
         [self addSubview:self.backdropVeilView];
 
-        // 2. Card Geometry (exact 2:3 iPhone 4S aspect ratio)
-        self.cardWidth = MIN(204.0f, floorf((float)(w * 0.64f)));
-        CGFloat previewH = floorf((float)(self.cardWidth * (h / MAX(1.0f, w))));
-        self.cardHeight = previewH + 32.0f;
-        self.cardStep = self.cardWidth + 22.0f;
-        self.sideInset = floorf((float)((w - self.cardWidth) * 0.5f));
-        self.cardTopY = floorf((float)((h - self.cardHeight) * 0.5f)) - 14.0f;
-        if (self.cardTopY < 32.0f) self.cardTopY = 32.0f;
+        // 2. Card Geometry (Portrait 2:3 vs Landscape 3:2)
+        if (isLandscape) {
+            self.cardWidth = MIN(248.0f, floorf((float)(w * 0.52f)));
+            CGFloat previewH = floorf((float)(self.cardWidth * (h / MAX(1.0f, w))));
+            self.cardHeight = previewH + 28.0f;
+            self.cardStep = self.cardWidth + 22.0f;
+            self.sideInset = floorf((float)((w - self.cardWidth) * 0.5f));
+            self.cardTopY = floorf((float)((h - self.cardHeight) * 0.5f)) - 14.0f;
+            if (self.cardTopY < 16.0f) self.cardTopY = 16.0f;
+        } else {
+            self.cardWidth = MIN(204.0f, floorf((float)(w * 0.64f)));
+            CGFloat previewH = floorf((float)(self.cardWidth * (h / MAX(1.0f, w))));
+            self.cardHeight = previewH + 32.0f;
+            self.cardStep = self.cardWidth + 22.0f;
+            self.sideInset = floorf((float)((w - self.cardWidth) * 0.5f));
+            self.cardTopY = floorf((float)((h - self.cardHeight) * 0.5f)) - 14.0f;
+            if (self.cardTopY < 32.0f) self.cardTopY = 32.0f;
+        }
 
         // 3. Horizontal Carousel
         self.cardsScrollView = [[UIScrollView alloc] initWithFrame:self.bounds];
@@ -800,10 +902,11 @@ static UIImage *S6BlurredSpringBoardBackdrop(void) {
         [self addSubview:self.emptyLabel];
 
         // 6. Liquid Glass "Clear All" Pill Button at bottom
-        CGFloat btnW = 122.0f;
-        CGFloat btnH = 34.0f;
+        CGFloat btnW = isLandscape ? 114.0f : 122.0f;
+        CGFloat btnH = isLandscape ? 30.0f : 34.0f;
+        CGFloat btnBottomPad = isLandscape ? 10.0f : 16.0f;
         self.clearAllButton = [UIButton buttonWithType:UIButtonTypeCustom];
-        self.clearAllButton.frame = CGRectMake(floorf((float)((w - btnW) * 0.5f)), h - 50.0f, btnW, btnH);
+        self.clearAllButton.frame = CGRectMake(floorf((float)((w - btnW) * 0.5f)), h - btnH - btnBottomPad, btnW, btnH);
         self.clearAllButton.backgroundColor = [UIColor clearColor];
         self.clearAllButton.layer.cornerRadius = btnH * 0.5f;
         self.clearAllButton.layer.shadowColor = [UIColor blackColor].CGColor;
@@ -1168,20 +1271,25 @@ typedef enum {
 @property (nonatomic, assign) BOOL darwinRegistered;
 @property (nonatomic, copy) NSString *lastSnapBundleID;
 @property (nonatomic, assign) CFAbsoluteTime lastSnapTime;
+@property (nonatomic, assign) UIInterfaceOrientation lastSnapOrientation;
+@property (nonatomic, strong) UIImage *cachedHomeBlur;
 + (S6Manager *)sharedManager;
 - (void)installHomeBarIfNeeded;
 - (void)registerDarwinObserversIfNeeded;
+- (void)layoutHomeBarForOrientation:(UIInterfaceOrientation)orient;
 - (void)refreshHomeBarAppearance;
-- (void)showHomeBarTemporarily;
+- (void)showHomeBarForOrientation:(UIInterfaceOrientation)orient;
 - (void)hideHomeBarAnimated:(BOOL)animated;
 - (void)hideHomeBarForLock:(BOOL)locked;
 - (BOOL)isSwitcherOpen;
 - (void)toggleSwitcherAnimated:(BOOL)animated;
 - (void)openSwitcherAnimated:(BOOL)animated fromLiveCard:(UIView *)liveCard liveScreen:(UIImage *)liveScreen;
+- (void)openSwitcherAnimated:(BOOL)animated fromLiveCard:(UIView *)liveCard liveScreen:(UIImage *)liveScreen orientation:(UIInterfaceOrientation)orient;
 - (void)dismissSwitcherToHome:(BOOL)goHome animated:(BOOL)animated;
 - (void)captureCurrentAppSnapshotIfNeeded;
+- (void)captureCurrentAppSnapshotForOrientation:(UIInterfaceOrientation)orient;
 - (void)handleRemoteGoHome;
-- (void)handleRemoteOpenSwitcher;
+- (void)handleRemoteOpenSwitcherWithOrientation:(UIInterfaceOrientation)orient;
 - (void)handleRemoteSwitchRelative:(NSInteger)delta;
 @end
 
@@ -1195,17 +1303,29 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
     void (^work)(void) = ^{
         S6Manager *mgr = [S6Manager sharedManager];
         if ([n isEqualToString:(__bridge NSString *)kS6NotifyCaptureSnap]) {
-            [mgr captureCurrentAppSnapshotIfNeeded];
+            [mgr captureCurrentAppSnapshotForOrientation:UIInterfaceOrientationPortrait];
+        } else if ([n isEqualToString:(__bridge NSString *)kS6NotifyCaptureSnapLandR]) {
+            [mgr captureCurrentAppSnapshotForOrientation:UIInterfaceOrientationLandscapeRight];
+        } else if ([n isEqualToString:(__bridge NSString *)kS6NotifyCaptureSnapLandL]) {
+            [mgr captureCurrentAppSnapshotForOrientation:UIInterfaceOrientationLandscapeLeft];
         } else if ([n isEqualToString:(__bridge NSString *)kS6NotifyGoHome]) {
             [mgr handleRemoteGoHome];
         } else if ([n isEqualToString:(__bridge NSString *)kS6NotifyOpenSwitcher]) {
-            [mgr handleRemoteOpenSwitcher];
+            [mgr handleRemoteOpenSwitcherWithOrientation:UIInterfaceOrientationPortrait];
+        } else if ([n isEqualToString:(__bridge NSString *)kS6NotifyOpenSwitcherLandR]) {
+            [mgr handleRemoteOpenSwitcherWithOrientation:UIInterfaceOrientationLandscapeRight];
+        } else if ([n isEqualToString:(__bridge NSString *)kS6NotifyOpenSwitcherLandL]) {
+            [mgr handleRemoteOpenSwitcherWithOrientation:UIInterfaceOrientationLandscapeLeft];
         } else if ([n isEqualToString:(__bridge NSString *)kS6NotifySwitchPrev]) {
             [mgr handleRemoteSwitchRelative:1];
         } else if ([n isEqualToString:(__bridge NSString *)kS6NotifySwitchNext]) {
             [mgr handleRemoteSwitchRelative:-1];
         } else if ([n isEqualToString:(__bridge NSString *)kS6NotifyShowBar]) {
-            [mgr showHomeBarTemporarily];
+            [mgr showHomeBarForOrientation:UIInterfaceOrientationPortrait];
+        } else if ([n isEqualToString:(__bridge NSString *)kS6NotifyShowBarLandR]) {
+            [mgr showHomeBarForOrientation:UIInterfaceOrientationLandscapeRight];
+        } else if ([n isEqualToString:(__bridge NSString *)kS6NotifyShowBarLandL]) {
+            [mgr showHomeBarForOrientation:UIInterfaceOrientationLandscapeLeft];
         } else if ([n isEqualToString:(__bridge NSString *)kS6NotifyHideBar]) {
             [mgr hideHomeBarAnimated:YES];
         }
@@ -1230,20 +1350,66 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
     if (self.darwinRegistered) return;
     self.darwinRegistered = YES;
     CFNotificationCenterRef nc = CFNotificationCenterGetDarwinNotifyCenter();
-    CFNotificationCenterAddObserver(nc, (__bridge const void *)self, S6DarwinNotificationCallback,
-                                    kS6NotifyCaptureSnap, NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
-    CFNotificationCenterAddObserver(nc, (__bridge const void *)self, S6DarwinNotificationCallback,
-                                    kS6NotifyGoHome, NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
-    CFNotificationCenterAddObserver(nc, (__bridge const void *)self, S6DarwinNotificationCallback,
-                                    kS6NotifyOpenSwitcher, NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
-    CFNotificationCenterAddObserver(nc, (__bridge const void *)self, S6DarwinNotificationCallback,
-                                    kS6NotifySwitchPrev, NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
-    CFNotificationCenterAddObserver(nc, (__bridge const void *)self, S6DarwinNotificationCallback,
-                                    kS6NotifySwitchNext, NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
-    CFNotificationCenterAddObserver(nc, (__bridge const void *)self, S6DarwinNotificationCallback,
-                                    kS6NotifyShowBar, NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
-    CFNotificationCenterAddObserver(nc, (__bridge const void *)self, S6DarwinNotificationCallback,
-                                    kS6NotifyHideBar, NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+    CFStringRef names[] = {
+        kS6NotifyCaptureSnap, kS6NotifyCaptureSnapLandR, kS6NotifyCaptureSnapLandL,
+        kS6NotifyGoHome,
+        kS6NotifyOpenSwitcher, kS6NotifyOpenSwitcherLandR, kS6NotifyOpenSwitcherLandL,
+        kS6NotifySwitchPrev, kS6NotifySwitchNext,
+        kS6NotifyShowBar, kS6NotifyShowBarLandR, kS6NotifyShowBarLandL,
+        kS6NotifyHideBar
+    };
+    size_t count = sizeof(names) / sizeof(names[0]);
+    for (size_t i = 0; i < count; i++) {
+        CFNotificationCenterAddObserver(nc, (__bridge const void *)self, S6DarwinNotificationCallback,
+                                        names[i], NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+    }
+}
+
+- (void)layoutHomeBarForOrientation:(UIInterfaceOrientation)orient {
+    if (!self.homeBarWindow || !self.homeBarPill) return;
+    CGRect sb = [UIScreen mainScreen].bounds;
+    CGFloat w = sb.size.width;
+    CGFloat h = sb.size.height;
+    CGFloat strip = 18.0f;
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if (orient == UIInterfaceOrientationLandscapeRight) {
+        // Visual bottom is x = 0 (volume button side)
+        CGFloat barH = h - 80.0f;
+        self.homeBarWindow.frame = CGRectMake(0.0f, 40.0f, strip, barH);
+        CGFloat pillW = 4.0f;
+        CGFloat pillH = 144.0f;
+        self.homeBarPill.frame = CGRectMake(4.0f, floorf((float)((barH - pillH) * 0.5f)), pillW, pillH);
+        self.homeBarPill.layer.cornerRadius = 2.0f;
+        self.homeBarPill.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self.homeBarPill.bounds cornerRadius:2.0f].CGPath;
+    } else if (orient == UIInterfaceOrientationLandscapeLeft) {
+        // Visual bottom is x = w (SIM tray side)
+        CGFloat barH = h - 80.0f;
+        self.homeBarWindow.frame = CGRectMake(w - strip, 40.0f, strip, barH);
+        CGFloat pillW = 4.0f;
+        CGFloat pillH = 144.0f;
+        self.homeBarPill.frame = CGRectMake(strip - pillW - 4.0f, floorf((float)((barH - pillH) * 0.5f)), pillW, pillH);
+        self.homeBarPill.layer.cornerRadius = 2.0f;
+        self.homeBarPill.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self.homeBarPill.bounds cornerRadius:2.0f].CGPath;
+    } else if (orient == UIInterfaceOrientationPortraitUpsideDown) {
+        CGFloat barW = w - 72.0f;
+        self.homeBarWindow.frame = CGRectMake(36.0f, 0.0f, barW, strip);
+        CGFloat pillW = 118.0f;
+        CGFloat pillH = 4.0f;
+        self.homeBarPill.frame = CGRectMake(floorf((float)((barW - pillW) * 0.5f)), 4.0f, pillW, pillH);
+        self.homeBarPill.layer.cornerRadius = 2.0f;
+        self.homeBarPill.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self.homeBarPill.bounds cornerRadius:2.0f].CGPath;
+    } else {
+        CGFloat barW = w - 72.0f;
+        self.homeBarWindow.frame = CGRectMake(36.0f, h - strip, barW, strip);
+        CGFloat pillW = 118.0f;
+        CGFloat pillH = 4.0f;
+        self.homeBarPill.frame = CGRectMake(floorf((float)((barW - pillW) * 0.5f)), strip - pillH - 4.0f, pillW, pillH);
+        self.homeBarPill.layer.cornerRadius = 2.0f;
+        self.homeBarPill.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self.homeBarPill.bounds cornerRadius:2.0f].CGPath;
+    }
+    [CATransaction commit];
 }
 
 - (void)installHomeBarIfNeeded {
@@ -1253,36 +1419,24 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
     if (screenBounds.size.width < 100.0f || screenBounds.size.height < 100.0f) return;
 
     self.homeBarInstalled = YES;
-    CGFloat w = screenBounds.size.width;
-    CGFloat h = screenBounds.size.height;
 
-    // 18pt bottom touch strip centered (fits under LiquidGlassDock6, leaves corners free)
-    CGFloat barWinH = 18.0f;
-    CGFloat barWinX = 36.0f;
-    CGFloat barWinW = w - barWinX * 2.0f;
-
-    self.homeBarWindow = [[UIWindow alloc] initWithFrame:CGRectMake(barWinX, h - barWinH, barWinW, barWinH)];
+    self.homeBarWindow = [[UIWindow alloc] initWithFrame:CGRectZero];
     self.homeBarWindow.windowLevel = 1050.0f;
     self.homeBarWindow.backgroundColor = [UIColor clearColor];
     self.homeBarWindow.clipsToBounds = NO;
     self.homeBarWindow.userInteractionEnabled = YES;
 
-    // Translucent white iPhone X Home Indicator pill (118x4pt)
-    CGFloat pillW = 118.0f;
-    CGFloat pillH = 4.0f;
-    self.homeBarPill = [[UIView alloc] initWithFrame:CGRectMake(floorf((float)((barWinW - pillW) * 0.5f)),
-                                                                barWinH - pillH - 4.0f,
-                                                                pillW, pillH)];
+    self.homeBarPill = [[UIView alloc] initWithFrame:CGRectZero];
     self.homeBarPill.backgroundColor = [UIColor colorWithWhite:1.0f alpha:0.82f];
-    self.homeBarPill.layer.cornerRadius = pillH * 0.5f;
     self.homeBarPill.layer.shadowColor = [UIColor blackColor].CGColor;
     self.homeBarPill.layer.shadowOpacity = 0.48f;
     self.homeBarPill.layer.shadowRadius = 2.0f;
     self.homeBarPill.layer.shadowOffset = CGSizeMake(0.0f, 0.5f);
-    self.homeBarPill.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self.homeBarPill.bounds cornerRadius:pillH * 0.5f].CGPath;
     self.homeBarPill.alpha = 0.0f;
     self.homeBarPill.userInteractionEnabled = NO;
     [self.homeBarWindow addSubview:self.homeBarPill];
+
+    [self layoutHomeBarForOrientation:UIInterfaceOrientationPortrait];
 
     self.homeBarPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onHomeBarPan:)];
     self.homeBarPan.delegate = self;
@@ -1300,8 +1454,9 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
     }
 }
 
-- (void)showHomeBarTemporarily {
+- (void)showHomeBarForOrientation:(UIInterfaceOrientation)orient {
     if (!self.homeBarWindow || S6IsDeviceLocked() || self.switcherView != nil) return;
+    [self layoutHomeBarForOrientation:orient];
     self.homeBarWindow.hidden = NO;
     [self invalidateBarAutoHideTimer];
     [UIView animateWithDuration:0.12 animations:^{
@@ -1342,6 +1497,9 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
     }
     self.homeBarWindow.hidden = NO;
     BOOL inApp = (S6FrontMostApplication() != nil);
+    if (!inApp) {
+        [self layoutHomeBarForOrientation:UIInterfaceOrientationPortrait];
+    }
     self.homeBarWindow.userInteractionEnabled = !inApp;
     // Stay hidden when idle so bottom tab bars / content are never covered!
     [self hideHomeBarAnimated:YES];
@@ -1363,23 +1521,29 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
 }
 
 - (void)captureCurrentAppSnapshotIfNeeded {
+    [self captureCurrentAppSnapshotForOrientation:S6CurrentSpringBoardOrientation()];
+}
+
+- (void)captureCurrentAppSnapshotForOrientation:(UIInterfaceOrientation)orient {
     SBApplication *front = S6FrontMostApplication();
     if (!front || ![front respondsToSelector:@selector(displayIdentifier)]) return;
     NSString *bid = [front displayIdentifier];
     if (bid.length == 0) return;
     UIImage *live = S6CaptureLiveScreenImage();
     if (live) {
-        UIImage *thumb = S6DownscaleImage(live, CGSizeMake(204.0f, 306.0f), 1.5f);
+        UIImage *thumb = S6OrientedDownscaleImage(live, orient, 1.5f);
         if (thumb) {
             S6CacheSnapshot(thumb, bid);
             self.lastSnapBundleID = bid;
             self.lastSnapTime = CFAbsoluteTimeGetCurrent();
+            self.lastSnapOrientation = orient;
         }
     }
 }
 
 - (void)handleRemoteGoHome {
     if (S6IsDeviceLocked()) return;
+    [self hideHomeBarAnimated:NO];
     if (self.switcherView) {
         [self dismissSwitcherToHome:YES animated:YES];
         return;
@@ -1392,11 +1556,11 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
     }
 }
 
-- (void)handleRemoteOpenSwitcher {
+- (void)handleRemoteOpenSwitcherWithOrientation:(UIInterfaceOrientation)orient {
     if (S6IsDeviceLocked()) return;
     [self installHomeBarIfNeeded];
     if (!self.switcherView) {
-        [self openSwitcherAnimated:YES fromLiveCard:nil liveScreen:nil];
+        [self openSwitcherAnimated:YES fromLiveCard:nil liveScreen:nil orientation:orient];
     }
 }
 
@@ -1793,24 +1957,39 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
 }
 
 - (void)openSwitcherAnimated:(BOOL)animated fromLiveCard:(UIView *)liveCard liveScreen:(UIImage *)liveScreen {
+    UIInterfaceOrientation orient = S6CurrentSpringBoardOrientation();
+    [self openSwitcherAnimated:animated fromLiveCard:liveCard liveScreen:liveScreen orientation:orient];
+}
+
+- (void)openSwitcherAnimated:(BOOL)animated fromLiveCard:(UIView *)liveCard liveScreen:(UIImage *)liveScreen orientation:(UIInterfaceOrientation)orient {
     if (S6IsDeviceLocked()) return;
     if (self.switcherView) return;
 
     SBApplication *front = S6FrontMostApplication();
     NSString *frontID = (front && [front respondsToSelector:@selector(displayIdentifier)]) ? [front displayIdentifier] : nil;
 
+    // On Home Screen always stay Portrait
+    if (frontID.length == 0) {
+        orient = UIInterfaceOrientationPortrait;
+    }
+
+    UIImage *frontThumb = nil;
     if (frontID.length > 0) {
         BOOL hasFreshPreSnap = (self.lastSnapBundleID && [self.lastSnapBundleID isEqualToString:frontID] &&
                                 (CFAbsoluteTimeGetCurrent() - self.lastSnapTime) < 3.0 &&
                                 gSnapshotCache && [gSnapshotCache objectForKey:frontID] != nil);
-        if (!hasFreshPreSnap) {
+        if (hasFreshPreSnap) {
+            frontThumb = [gSnapshotCache objectForKey:frontID];
+        } else {
             UIImage *src = liveScreen ? liveScreen : S6CaptureLiveScreenImage();
             if (src) {
-                UIImage *thumb = S6DownscaleImage(src, CGSizeMake(204.0f, 306.0f), 1.5f);
+                UIImage *thumb = S6OrientedDownscaleImage(src, orient, 1.5f);
                 if (thumb) {
                     S6CacheSnapshot(thumb, frontID);
                     self.lastSnapBundleID = frontID;
                     self.lastSnapTime = CFAbsoluteTimeGetCurrent();
+                    self.lastSnapOrientation = orient;
+                    frontThumb = thumb;
                 }
             }
         }
@@ -1818,10 +1997,26 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
 
     NSArray *ids = S6RecentBundleIdentifiers();
     CGRect sb = [UIScreen mainScreen].bounds;
+    BOOL isLand = UIInterfaceOrientationIsLandscape(orient);
+    CGSize svSize = isLand ? CGSizeMake(sb.size.height, sb.size.width) : sb.size;
 
-    UIImage *blurredBg = S6BlurredSpringBoardBackdrop();
-    if (!blurredBg && liveScreen) {
-        blurredBg = S6BlurredImageFromImage(liveScreen, sb.size);
+    // Build 100% opaque frosted blurred backdrop:
+    // - Inside any app: blur the foreground app's upright snapshot (never SpringBoard's transparent hole!)
+    // - On Home Screen: blur SpringBoard Home Screen and cache it as fallback
+    UIImage *blurredBg = nil;
+    if (frontID.length > 0) {
+        UIImage *blurSrc = frontThumb ? frontThumb : (liveScreen ? S6OrientedDownscaleImage(liveScreen, orient, 1.0f) : nil);
+        if (blurSrc) {
+            blurredBg = S6BlurredImageFromImage(blurSrc, svSize);
+        }
+        if (!blurredBg) {
+            blurredBg = self.cachedHomeBlur;
+        }
+    } else {
+        blurredBg = S6BlurredSpringBoardBackdrop();
+        if (blurredBg) {
+            self.cachedHomeBlur = blurredBg;
+        }
     }
 
     [self ensureOverlayWindow];
@@ -1830,10 +2025,18 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
     self.homeBarPill.transform = CGAffineTransformIdentity;
     self.homeBarWindow.hidden = YES;
 
-    S6SwitcherView *sv = [[S6SwitcherView alloc] initWithFrame:sb
+    S6SwitcherView *sv = [[S6SwitcherView alloc] initWithFrame:CGRectMake(0.0f, 0.0f, svSize.width, svSize.height)
                                                      bundleIDs:ids
                                                  frontBundleID:frontID
                                                blurredBackdrop:blurredBg];
+    sv.center = CGPointMake(sb.size.width * 0.5f, sb.size.height * 0.5f);
+    if (orient == UIInterfaceOrientationLandscapeRight) {
+        sv.transform = CGAffineTransformMakeRotation((CGFloat)M_PI_2);
+    } else if (orient == UIInterfaceOrientationLandscapeLeft) {
+        sv.transform = CGAffineTransformMakeRotation(-(CGFloat)M_PI_2);
+    } else if (orient == UIInterfaceOrientationPortraitUpsideDown) {
+        sv.transform = CGAffineTransformMakeRotation((CGFloat)M_PI);
+    }
     __weak S6Manager *weakSelf = self;
     sv.onDidDismiss = ^{
         S6Manager *ss = weakSelf;
@@ -1994,11 +2197,42 @@ static void S6PostDarwin(CFStringRef name) {
     CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), name, NULL, NULL, TRUE);
 }
 
+static void S6PostCaptureForOrientation(UIInterfaceOrientation orient) {
+    if (orient == UIInterfaceOrientationLandscapeRight) {
+        S6PostDarwin(kS6NotifyCaptureSnapLandR);
+    } else if (orient == UIInterfaceOrientationLandscapeLeft) {
+        S6PostDarwin(kS6NotifyCaptureSnapLandL);
+    } else {
+        S6PostDarwin(kS6NotifyCaptureSnap);
+    }
+}
+
+static void S6PostShowBarForOrientation(UIInterfaceOrientation orient) {
+    if (orient == UIInterfaceOrientationLandscapeRight) {
+        S6PostDarwin(kS6NotifyShowBarLandR);
+    } else if (orient == UIInterfaceOrientationLandscapeLeft) {
+        S6PostDarwin(kS6NotifyShowBarLandL);
+    } else {
+        S6PostDarwin(kS6NotifyShowBar);
+    }
+}
+
+static void S6PostOpenSwitcherForOrientation(UIInterfaceOrientation orient) {
+    if (orient == UIInterfaceOrientationLandscapeRight) {
+        S6PostDarwin(kS6NotifyOpenSwitcherLandR);
+    } else if (orient == UIInterfaceOrientationLandscapeLeft) {
+        S6PostDarwin(kS6NotifyOpenSwitcherLandL);
+    } else {
+        S6PostDarwin(kS6NotifyOpenSwitcher);
+    }
+}
+
 @interface S6AppGestureController : NSObject
 @property (nonatomic, assign) BOOL tracking;
 @property (nonatomic, assign) BOOL committed;
 @property (nonatomic, assign) BOOL holdFired;
 @property (nonatomic, assign) S6DragMode dragMode;
+@property (nonatomic, assign) UIInterfaceOrientation dragOrientation;
 @property (nonatomic, assign) CGPoint startPoint;
 @property (nonatomic, assign) CGPoint lastPoint;
 @property (nonatomic, assign) NSTimeInterval lastTimestamp;
@@ -2127,7 +2361,7 @@ static S6AppGestureController *gAppGestureCtrl = nil;
     [self invalidateHoldTimer];
     if (!self.tracking || !self.committed || self.holdFired || self.dragMode != S6DragModeVertical) return;
     self.holdFired = YES;
-    S6PostDarwin(kS6NotifyOpenSwitcher);
+    S6PostOpenSwitcherForOrientation(self.dragOrientation);
     [self scheduleSilentRestore];
 }
 
@@ -2137,7 +2371,8 @@ static S6AppGestureController *gAppGestureCtrl = nil;
     NSSet *touches = [event allTouches];
     if (!touches || touches.count == 0) return NO;
 
-    // If not tracking yet, check for single-finger touch starting on bottom Home Bar edge
+    // If not tracking yet, check for single-finger touch starting on VISUAL bottom Home Bar edge
+    // (automatically adapts to Portrait, LandscapeRight, LandscapeLeft & PortraitUpsideDown!)
     if (!self.tracking) {
         if (touches.count != 1) return NO;
         UITouch *t = [touches anyObject];
@@ -2146,11 +2381,17 @@ static S6AppGestureController *gAppGestureCtrl = nil;
         UIWindow *tw = t.window;
         if (!tw || tw.windowLevel >= UIWindowLevelStatusBar) return NO;
         CGRect wb = tw.bounds;
-        if (wb.size.height < 300.0f || wb.size.width < 200.0f) return NO;
+        if (wb.size.height < 200.0f || wb.size.width < 200.0f) return NO;
 
-        CGPoint loc = [t locationInView:tw];
-        if (loc.y < wb.size.height - 24.0f) return NO;
-        if (loc.x < 24.0f || loc.x > wb.size.width - 24.0f) return NO;
+        UIInterfaceOrientation orient = [UIApplication sharedApplication].statusBarOrientation;
+        CGPoint rawLoc = [t locationInView:tw];
+        CGSize visSize = CGSizeZero;
+        CGPoint visLoc = S6VisualPointFromPortraitPoint(rawLoc, wb.size, orient, &visSize);
+
+        CGFloat edgeBand = UIInterfaceOrientationIsLandscape(orient) ? 26.0f : 24.0f;
+        CGFloat sideMargin = UIInterfaceOrientationIsLandscape(orient) ? 32.0f : 24.0f;
+        if (visLoc.y < visSize.height - edgeBand) return NO;
+        if (visLoc.x < sideMargin || visLoc.x > visSize.width - sideMargin) return NO;
 
         if (self.hasSavedWindowState) {
             [self restoreWindowAnimated:NO];
@@ -2160,9 +2401,10 @@ static S6AppGestureController *gAppGestureCtrl = nil;
         self.committed = NO;
         self.holdFired = NO;
         self.dragMode = S6DragModeUndecided;
+        self.dragOrientation = orient;
         self.trackedTouch = t;
-        self.startPoint = loc;
-        self.lastPoint = loc;
+        self.startPoint = visLoc;
+        self.lastPoint = visLoc;
         self.lastTimestamp = t.timestamp;
         self.velX = 0.0f;
         self.velY = 0.0f;
@@ -2176,16 +2418,19 @@ static S6AppGestureController *gAppGestureCtrl = nil;
     }
 
     UIWindow *tw = t.window;
-    CGPoint loc = tw ? [t locationInView:tw] : [t locationInView:nil];
-    CGFloat dx = loc.x - self.startPoint.x;
-    CGFloat dy = self.startPoint.y - loc.y; // positive = dragging UP
+    CGSize winSize = tw ? tw.bounds.size : [UIScreen mainScreen].bounds.size;
+    CGPoint rawLoc = tw ? [t locationInView:tw] : [t locationInView:nil];
+    CGPoint visLoc = S6VisualPointFromPortraitPoint(rawLoc, winSize, self.dragOrientation, NULL);
+
+    CGFloat dx = visLoc.x - self.startPoint.x;
+    CGFloat dy = self.startPoint.y - visLoc.y; // positive = dragging visual UP
     NSTimeInterval dt = t.timestamp - self.lastTimestamp;
     if (dt > 0.001) {
-        CGFloat instVx = (CGFloat)((loc.x - self.lastPoint.x) / dt);
-        CGFloat instVy = (CGFloat)((self.lastPoint.y - loc.y) / dt); // positive = UP
+        CGFloat instVx = (CGFloat)((visLoc.x - self.lastPoint.x) / dt);
+        CGFloat instVy = (CGFloat)((self.lastPoint.y - visLoc.y) / dt); // positive = visual UP
         self.velX = self.velX * 0.35f + instVx * 0.65f;
         self.velY = self.velY * 0.35f + instVy * 0.65f;
-        self.lastPoint = loc;
+        self.lastPoint = visLoc;
         self.lastTimestamp = t.timestamp;
     }
 
@@ -2196,8 +2441,8 @@ static S6AppGestureController *gAppGestureCtrl = nil;
                 self.committed = YES;
                 self.dragMode = (dy >= 12.0f && dy >= absX * 0.85f) ? S6DragModeVertical : S6DragModeHorizontal;
                 // Ask SpringBoard to snapshot full-screen app BEFORE shrinking window & showing Home Bar!
-                S6PostDarwin(kS6NotifyCaptureSnap);
-                S6PostDarwin(kS6NotifyShowBar);
+                S6PostCaptureForOrientation(self.dragOrientation);
+                S6PostShowBarForOrientation(self.dragOrientation);
                 [self cancelAppTouch:t event:event];
                 [self beginWindowTransformIfPossible];
             } else {
@@ -2208,20 +2453,22 @@ static S6AppGestureController *gAppGestureCtrl = nil;
         if (self.holdFired) return YES;
 
         UIWindow *kw = self.transformedWindow;
+        BOOL isLand = UIInterfaceOrientationIsLandscape(self.dragOrientation);
         if (self.dragMode == S6DragModeVertical) {
             CGFloat clampedDy = MAX(0.0f, dy);
-            CGFloat prog = MIN(1.0f, clampedDy / 220.0f);
+            CGFloat maxSpan = isLand ? 160.0f : 220.0f;
+            CGFloat prog = MIN(1.0f, clampedDy / maxSpan);
             if (kw) {
                 CGFloat sc = 1.0f - prog * 0.42f;
-                CGFloat tx = dx * 0.35f;
-                CGFloat ty = -clampedDy * 0.40f;
-                kw.layer.cornerRadius = MIN(26.0f, prog * 34.0f);
+                CGPoint pDelta = S6PortraitDeltaFromVisualDelta(dx * 0.35f, -clampedDy * 0.40f, self.dragOrientation);
+                kw.layer.cornerRadius = MIN(24.0f, prog * 34.0f);
                 kw.transform = CGAffineTransformConcat(
                     CGAffineTransformMakeScale(sc, sc),
-                    CGAffineTransformMakeTranslation(tx, ty));
+                    CGAffineTransformMakeTranslation(pDelta.x, pDelta.y));
             }
-            // Pause while dragged up -> open App Switcher!
-            if (clampedDy >= 48.0f && fabsf((float)self.velY) < 140.0f) {
+            // Pause while dragged visual UP -> open App Switcher!
+            CGFloat holdDist = isLand ? 38.0f : 48.0f;
+            if (clampedDy >= holdDist && fabsf((float)self.velY) < 140.0f) {
                 if (!self.holdTimer) {
                     self.holdTimer = [NSTimer scheduledTimerWithTimeInterval:0.18
                                                                       target:self
@@ -2237,10 +2484,11 @@ static S6AppGestureController *gAppGestureCtrl = nil;
             if (kw) {
                 CGFloat prog = MIN(1.0f, fabsf((float)dx) / 260.0f);
                 CGFloat sc = 1.0f - prog * 0.08f;
+                CGPoint pDelta = S6PortraitDeltaFromVisualDelta(dx * 0.55f, 0.0f, self.dragOrientation);
                 kw.layer.cornerRadius = MIN(20.0f, prog * 30.0f);
                 kw.transform = CGAffineTransformConcat(
                     CGAffineTransformMakeScale(sc, sc),
-                    CGAffineTransformMakeTranslation(dx * 0.55f, 0.0f));
+                    CGAffineTransformMakeTranslation(pDelta.x, pDelta.y));
             }
         }
         return YES;
@@ -2251,6 +2499,7 @@ static S6AppGestureController *gAppGestureCtrl = nil;
         BOOL wasCommitted = self.committed;
         BOOL wasHoldFired = self.holdFired;
         S6DragMode mode = self.dragMode;
+        UIInterfaceOrientation orient = self.dragOrientation;
         CGFloat finalVx = self.velX;
         CGFloat finalVy = self.velY;
 
@@ -2272,6 +2521,7 @@ static S6AppGestureController *gAppGestureCtrl = nil;
             return YES;
         }
 
+        BOOL isLand = UIInterfaceOrientationIsLandscape(orient);
         if (mode == S6DragModeHorizontal) {
             if (dx >= 48.0f || finalVx >= 320.0f) {
                 S6PostDarwin(kS6NotifySwitchPrev);
@@ -2283,11 +2533,13 @@ static S6AppGestureController *gAppGestureCtrl = nil;
                 [self restoreWindowAnimated:YES];
             }
         } else {
-            if ((finalVy > 340.0f && dy > 20.0f) || (dy > 96.0f && finalVy >= -120.0f)) {
+            CGFloat highDist = isLand ? 76.0f : 96.0f;
+            CGFloat midDist = isLand ? 36.0f : 46.0f;
+            if ((finalVy > 340.0f && dy > 20.0f) || (dy > highDist && finalVy >= -120.0f)) {
                 S6PostDarwin(kS6NotifyGoHome);
                 [self scheduleSilentRestore];
-            } else if (dy >= 46.0f) {
-                S6PostDarwin(kS6NotifyOpenSwitcher);
+            } else if (dy >= midDist) {
+                S6PostOpenSwitcherForOrientation(orient);
                 [self scheduleSilentRestore];
             } else {
                 [self restoreWindowAnimated:YES];
