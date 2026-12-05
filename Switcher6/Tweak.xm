@@ -6,7 +6,7 @@
 #import <signal.h>
 
 // ============================================================================
-// Switcher6 v1.2.4 — 60 FPS Fluid iPhone X Gestures + Card App Switcher
+// Switcher6 v1.2.5 — 60 FPS Fluid iPhone X Gestures + Card App Switcher
 // Built for iPhone 4S (iOS 6, armv7, 512MB RAM, PowerVR SGX543):
 // - GPU-rasterized live in-app drag (1x texture bake -> locked 60 FPS on SGX543!)
 // - Fluid modern iOS cubic-bezier curves + async off-screen snapshot decoding
@@ -105,6 +105,21 @@ static BOOL gSwitcherLaunchingApp = NO;
 // ============================================================================
 // Safe SpringBoard Runtime Helpers (100% respondsToSelector-guarded)
 // ============================================================================
+static BOOL S6IsAssistiveTouchEnabled(void) {
+    CFPreferencesAppSynchronize(CFSTR("com.apple.Accessibility"));
+    Boolean valid = false;
+    Boolean val = CFPreferencesGetAppBooleanValue(CFSTR("AssistiveTouchEnabled"),
+                                                  CFSTR("com.apple.Accessibility"),
+                                                  &valid);
+    if (valid) return (val ? YES : NO);
+    NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Library/Preferences/com.apple.Accessibility.plist"];
+    id v = d ? [d objectForKey:@"AssistiveTouchEnabled"] : nil;
+    if (v && [v respondsToSelector:@selector(boolValue)]) {
+        return [v boolValue];
+    }
+    return NO;
+}
+
 static BOOL S6IsDeviceLocked(void) {
     Class awayCls = NSClassFromString(@"SBAwayController");
     if (awayCls && [awayCls respondsToSelector:@selector(sharedAwayControllerIfExists)]) {
@@ -1382,6 +1397,7 @@ typedef enum {
 @property (nonatomic, copy) NSString *lastSnapBundleID;
 @property (nonatomic, assign) CFAbsoluteTime lastSnapTime;
 @property (nonatomic, assign) UIInterfaceOrientation lastSnapOrientation;
+@property (nonatomic, assign) NSUInteger pendingOpenToken;
 @property (nonatomic, strong) UIImage *cachedHomeBlur;
 + (S6Manager *)sharedManager;
 - (void)installHomeBarIfNeeded;
@@ -1393,6 +1409,8 @@ typedef enum {
 - (void)hideHomeBarForLock:(BOOL)locked;
 - (BOOL)isSwitcherOpen;
 - (void)toggleSwitcherAnimated:(BOOL)animated;
+- (void)toggleSwitcherFromHomeButton;
+- (void)openSwitcherFromHomeButton;
 - (void)openSwitcherAnimated:(BOOL)animated fromLiveCard:(UIView *)liveCard liveScreen:(UIImage *)liveScreen;
 - (void)openSwitcherAnimated:(BOOL)animated fromLiveCard:(UIView *)liveCard liveScreen:(UIImage *)liveScreen orientation:(UIInterfaceOrientation)orient preferPreSnap:(BOOL)preferPreSnap;
 - (void)dismissSwitcherToHome:(BOOL)goHome animated:(BOOL)animated;
@@ -2058,10 +2076,39 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
 
 - (void)toggleSwitcherAnimated:(BOOL)animated {
     if (S6IsDeviceLocked()) return;
+    self.pendingOpenToken = self.pendingOpenToken + 1;
     if (self.switcherView) {
         [self dismissSwitcherToHome:NO animated:animated];
     } else {
         [self openSwitcherAnimated:animated fromLiveCard:nil liveScreen:nil];
+    }
+}
+
+- (void)toggleSwitcherFromHomeButton {
+    if (S6IsDeviceLocked()) return;
+    if (self.switcherView) {
+        self.pendingOpenToken = self.pendingOpenToken + 1;
+        [self dismissSwitcherToHome:NO animated:YES];
+        return;
+    }
+    [self openSwitcherFromHomeButton];
+}
+
+- (void)openSwitcherFromHomeButton {
+    if (S6IsDeviceLocked() || self.switcherView != nil) return;
+    self.pendingOpenToken = self.pendingOpenToken + 1;
+    // If AssistiveTouch is active inside an app, wait ~0.26s for its popup menu to collapse
+    // before capturing the screen so AssistiveTouch buttons are never burned into the app card!
+    if (S6FrontMostApplication() != nil && S6IsAssistiveTouchEnabled()) {
+        NSUInteger tok = self.pendingOpenToken;
+        __weak S6Manager *weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.26 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            S6Manager *ss = weakSelf;
+            if (!ss || ss.pendingOpenToken != tok || ss.switcherView != nil || S6IsDeviceLocked()) return;
+            [ss openSwitcherAnimated:YES fromLiveCard:nil liveScreen:nil];
+        });
+    } else {
+        [self openSwitcherAnimated:YES fromLiveCard:nil liveScreen:nil];
     }
 }
 
@@ -2200,7 +2247,7 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
 - (void)handleMenuDoubleTap {
     if (!S6IsDeviceLocked()) {
         [[S6Manager sharedManager] installHomeBarIfNeeded];
-        [[S6Manager sharedManager] toggleSwitcherAnimated:YES];
+        [[S6Manager sharedManager] toggleSwitcherFromHomeButton];
         return;
     }
     %orig;
@@ -2215,7 +2262,7 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
         [[S6Manager sharedManager] dismissSwitcherToHome:YES animated:YES];
         return YES;
     }
-    if (!gBypassMenuHook) {
+    if (!gBypassMenuHook && !S6IsAssistiveTouchEnabled()) {
         [[S6Manager sharedManager] captureCurrentAppSnapshotIfNeeded];
     }
     BOOL res = %orig;
@@ -2228,7 +2275,7 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
 - (BOOL)_toggleSwitcher {
     if (!S6IsDeviceLocked()) {
         [[S6Manager sharedManager] installHomeBarIfNeeded];
-        [[S6Manager sharedManager] toggleSwitcherAnimated:YES];
+        [[S6Manager sharedManager] toggleSwitcherFromHomeButton];
         return YES;
     }
     return %orig;
@@ -2237,7 +2284,7 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
 - (void)activateSwitcher {
     if (!S6IsDeviceLocked()) {
         [[S6Manager sharedManager] installHomeBarIfNeeded];
-        [[S6Manager sharedManager] openSwitcherAnimated:YES fromLiveCard:nil liveScreen:nil];
+        [[S6Manager sharedManager] openSwitcherFromHomeButton];
         return;
     }
     %orig;
