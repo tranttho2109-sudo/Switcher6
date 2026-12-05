@@ -6,7 +6,7 @@
 #import <signal.h>
 
 // ============================================================================
-// Switcher6 v1.2.2 — 60 FPS Fluid iPhone X Gestures + Card App Switcher
+// Switcher6 v1.2.4 — 60 FPS Fluid iPhone X Gestures + Card App Switcher
 // Built for iPhone 4S (iOS 6, armv7, 512MB RAM, PowerVR SGX543):
 // - GPU-rasterized live in-app drag (1x texture bake -> locked 60 FPS on SGX543!)
 // - Fluid modern iOS cubic-bezier curves + async off-screen snapshot decoding
@@ -1394,7 +1394,7 @@ typedef enum {
 - (BOOL)isSwitcherOpen;
 - (void)toggleSwitcherAnimated:(BOOL)animated;
 - (void)openSwitcherAnimated:(BOOL)animated fromLiveCard:(UIView *)liveCard liveScreen:(UIImage *)liveScreen;
-- (void)openSwitcherAnimated:(BOOL)animated fromLiveCard:(UIView *)liveCard liveScreen:(UIImage *)liveScreen orientation:(UIInterfaceOrientation)orient;
+- (void)openSwitcherAnimated:(BOOL)animated fromLiveCard:(UIView *)liveCard liveScreen:(UIImage *)liveScreen orientation:(UIInterfaceOrientation)orient preferPreSnap:(BOOL)preferPreSnap;
 - (void)dismissSwitcherToHome:(BOOL)goHome animated:(BOOL)animated;
 - (void)captureCurrentAppSnapshotIfNeeded;
 - (void)captureCurrentAppSnapshotForOrientation:(UIInterfaceOrientation)orient;
@@ -1671,7 +1671,7 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
     if (S6IsDeviceLocked()) return;
     [self installHomeBarIfNeeded];
     if (!self.switcherView) {
-        [self openSwitcherAnimated:YES fromLiveCard:nil liveScreen:nil orientation:orient];
+        [self openSwitcherAnimated:YES fromLiveCard:nil liveScreen:nil orientation:orient preferPreSnap:YES];
     }
 }
 
@@ -1856,10 +1856,10 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
             self.dragBackdropView.alpha = MIN(1.0f, progress * 1.4f);
             self.dragDimView.alpha = MIN(1.0f, progress * 1.4f);
 
-            // Hold detection: dragged up >= 52pt and slowed down -> enter App Switcher!
-            if (dy >= 52.0f && fabsf((float)vel.y) < 130.0f) {
+            // Hold detection: dragged up >= 76pt and paused still (~0.30s) -> enter App Switcher!
+            if (dy >= 76.0f && fabsf((float)vel.y) < 65.0f) {
                 if (!self.holdTimer) {
-                    self.holdTimer = [NSTimer scheduledTimerWithTimeInterval:0.17
+                    self.holdTimer = [NSTimer scheduledTimerWithTimeInterval:0.30
                                                                       target:self
                                                                     selector:@selector(onHoldTimerFired)
                                                                     userInfo:nil
@@ -1904,12 +1904,12 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
             self.homeBarPill.alpha = 0.0f;
         }];
 
-        // On Home Screen: swipe up -> open Switcher, swipe right -> resume last app
+        // On Home Screen: deliberate swipe up -> open Switcher, deliberate swipe right -> resume last app
         if (self.dragFrontBundleID.length == 0) {
             if (pan.state == UIGestureRecognizerStateEnded) {
-                if (-tr.y >= 42.0f || -vel.y >= 380.0f) {
+                if (-tr.y >= 72.0f || (-vel.y >= 460.0f && -tr.y >= 44.0f)) {
                     [self openSwitcherAnimated:YES fromLiveCard:nil liveScreen:nil];
-                } else if (tr.x >= 50.0f || vel.x >= 380.0f) {
+                } else if (tr.x >= 68.0f || (vel.x >= 420.0f && tr.x >= 36.0f)) {
                     if (self.dragRecentIDs.count > 0) {
                         NSString *lastID = [self.dragRecentIDs objectAtIndex:0];
                         SBApplication *lastApp = S6ApplicationForBundleID(lastID);
@@ -1955,10 +1955,10 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
             return;
         }
 
-        // Vertical release: Fast flick up / high drag -> Go Home; Slow mid-height -> Switcher; Small -> Cancel
+        // Vertical release: swipe up & release -> Go Home; short nudge -> Cancel (Switcher requires hold)
         CGFloat dy = -tr.y;
         CGFloat vy = -vel.y;
-        if ((vy > 440.0f && dy > 22.0f) || (dy > 118.0f && vy >= -120.0f)) {
+        if ((vy > 240.0f && dy >= 30.0f) || (dy >= 64.0f && vy >= -120.0f)) {
             // Go Home!
             S6GoToHomeScreen();
             [UIView animateWithDuration:0.22
@@ -1975,9 +1975,6 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
                 [self clearDragViews];
                 [self refreshHomeBarAppearance];
             }];
-        } else if (dy >= 52.0f) {
-            // Open App Switcher smoothly from current card
-            [self transitionDragToSwitcher];
         } else {
             [self animateDragCancel];
         }
@@ -2070,10 +2067,10 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
 
 - (void)openSwitcherAnimated:(BOOL)animated fromLiveCard:(UIView *)liveCard liveScreen:(UIImage *)liveScreen {
     UIInterfaceOrientation orient = S6CurrentSpringBoardOrientation();
-    [self openSwitcherAnimated:animated fromLiveCard:liveCard liveScreen:liveScreen orientation:orient];
+    [self openSwitcherAnimated:animated fromLiveCard:liveCard liveScreen:liveScreen orientation:orient preferPreSnap:NO];
 }
 
-- (void)openSwitcherAnimated:(BOOL)animated fromLiveCard:(UIView *)liveCard liveScreen:(UIImage *)liveScreen orientation:(UIInterfaceOrientation)orient {
+- (void)openSwitcherAnimated:(BOOL)animated fromLiveCard:(UIView *)liveCard liveScreen:(UIImage *)liveScreen orientation:(UIInterfaceOrientation)orient preferPreSnap:(BOOL)preferPreSnap {
     if (S6IsDeviceLocked()) return;
     if (self.switcherView) return;
 
@@ -2087,8 +2084,9 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
 
     UIImage *frontThumb = nil;
     if (frontID.length > 0) {
-        BOOL hasFreshPreSnap = (self.lastSnapBundleID && [self.lastSnapBundleID isEqualToString:frontID] &&
-                                (CFAbsoluteTimeGetCurrent() - self.lastSnapTime) < 3.0 &&
+        BOOL hasFreshPreSnap = (preferPreSnap &&
+                                self.lastSnapBundleID && [self.lastSnapBundleID isEqualToString:frontID] &&
+                                (CFAbsoluteTimeGetCurrent() - self.lastSnapTime) < 4.0 &&
                                 gSnapshotCache && [gSnapshotCache objectForKey:frontID] != nil);
         if (hasFreshPreSnap) {
             frontThumb = [gSnapshotCache objectForKey:frontID];
@@ -2559,6 +2557,8 @@ static void S6AppRestoreDarwinCallback(CFNotificationCenterRef center,
         self.lastTimestamp = t.timestamp;
         self.velX = 0.0f;
         self.velY = 0.0f;
+        // Capture full-screen unshrunk snapshot right on Began (0ms before any window shrink -> zero black bezel!)
+        S6PostCaptureForOrientation(orient);
         // Let Began reach app so normal taps near bottom still work!
         return NO;
     }
@@ -2588,11 +2588,9 @@ static void S6AppRestoreDarwinCallback(CFNotificationCenterRef center,
     if (t.phase == UITouchPhaseMoved) {
         if (!self.committed) {
             CGFloat absX = fabsf((float)dx);
-            if (dy >= 12.0f || (absX >= 18.0f && absX > fabsf((float)dy) * 1.25f)) {
+            if (dy >= 16.0f || (absX >= 20.0f && absX > fabsf((float)dy) * 1.25f)) {
                 self.committed = YES;
-                self.dragMode = (dy >= 12.0f && dy >= absX * 0.85f) ? S6DragModeVertical : S6DragModeHorizontal;
-                // Ask SpringBoard to snapshot full-screen app BEFORE shrinking window & showing Home Bar!
-                S6PostCaptureForOrientation(self.dragOrientation);
+                self.dragMode = (dy >= 16.0f && dy >= absX * 0.85f) ? S6DragModeVertical : S6DragModeHorizontal;
                 S6PostShowBarForOrientation(self.dragOrientation);
                 [self cancelAppTouch:t event:event];
                 [self beginWindowTransformIfPossible];
@@ -2617,11 +2615,11 @@ static void S6AppRestoreDarwinCallback(CFNotificationCenterRef center,
                     CGAffineTransformMakeScale(sc, sc),
                     CGAffineTransformMakeTranslation(pDelta.x, pDelta.y));
             }
-            // Pause while dragged visual UP -> open App Switcher!
-            CGFloat holdDist = isLand ? 38.0f : 48.0f;
-            if (clampedDy >= holdDist && fabsf((float)self.velY) < 140.0f) {
+            // Deliberate pause while dragged up (~0.30s stillness) -> open App Switcher!
+            CGFloat holdDist = isLand ? 56.0f : 76.0f;
+            if (clampedDy >= holdDist && fabsf((float)self.velY) < 65.0f) {
                 if (!self.holdTimer) {
-                    self.holdTimer = [NSTimer scheduledTimerWithTimeInterval:0.18
+                    self.holdTimer = [NSTimer scheduledTimerWithTimeInterval:0.30
                                                                       target:self
                                                                     selector:@selector(onHoldTimerFired)
                                                                     userInfo:nil
@@ -2684,13 +2682,11 @@ static void S6AppRestoreDarwinCallback(CFNotificationCenterRef center,
                 [self restoreWindowAnimated:YES];
             }
         } else {
-            CGFloat highDist = isLand ? 76.0f : 96.0f;
-            CGFloat midDist = isLand ? 36.0f : 46.0f;
-            if ((finalVy > 340.0f && dy > 20.0f) || (dy > highDist && finalVy >= -120.0f)) {
+            // Swipe up & release -> Go Home (never pops up Switcher on a normal swipe!)
+            // Switcher only opens when you intentionally drag up & pause still (~0.30s) or double-tap Home.
+            CGFloat homeDist = isLand ? 50.0f : 64.0f;
+            if ((finalVy > 240.0f && dy >= 30.0f) || (dy >= homeDist && finalVy >= -120.0f)) {
                 S6PostDarwin(kS6NotifyGoHome);
-                [self scheduleSilentRestore];
-            } else if (dy >= midDist) {
-                S6PostOpenSwitcherForOrientation(orient);
                 [self scheduleSilentRestore];
             } else {
                 [self restoreWindowAnimated:YES];
