@@ -6,8 +6,9 @@
 #import <signal.h>
 
 // ============================================================================
-// Switcher6 v1.2.6 — 60 FPS Fluid iPhone X Gestures + Card App Switcher
+// Switcher6 v1.3.0 — 60 FPS Fluid iPhone X Gestures + Card App Switcher
 // Built for iPhone 4S (iOS 6, armv7, 512MB RAM, PowerVR SGX543):
+// - Clean in-app UIWindow snapshots (never captures AssistiveTouch menu/dot!)
 // - GPU-rasterized live in-app drag (1x texture bake -> locked 60 FPS on SGX543!)
 // - Fluid modern iOS cubic-bezier curves + async off-screen snapshot decoding
 // - Off-screen card culling (only composites visible 2-3 cards -> 60 FPS scroll!)
@@ -29,6 +30,8 @@ static CFStringRef const kS6NotifyShowBarLandR      = CFSTR("com.solidglass.swit
 static CFStringRef const kS6NotifyShowBarLandL      = CFSTR("com.solidglass.switcher6.showBarLandL");
 static CFStringRef const kS6NotifyHideBar           = CFSTR("com.solidglass.switcher6.hideBar");
 static CFStringRef const kS6NotifyRestoreApp        = CFSTR("com.solidglass.switcher6.restoreApp");
+static CFStringRef const kS6NotifyRequestAppSnap    = CFSTR("com.solidglass.switcher6.reqSnap");
+static CFStringRef const kS6NotifyAppSnapReady      = CFSTR("com.solidglass.switcher6.snapReady");
 
 @interface SBIcon : NSObject
 - (UIImage *)getIconImage:(int)format;
@@ -441,6 +444,39 @@ static void S6CacheSnapshot(UIImage *img, NSString *bundleID) {
         [gSnapshotOrder removeObjectAtIndex:0];
         [gSnapshotCache removeObjectForKey:oldest];
     }
+}
+
+static UIImage *S6LoadCleanInAppSnapshot(NSString *bundleID, NSTimeInterval maxAgeSec) {
+    if (!bundleID || bundleID.length == 0) return nil;
+    NSString *fname = [NSString stringWithFormat:@"s6_snap_%@.jpg", bundleID];
+    NSMutableArray *paths = [NSMutableArray array];
+
+    SBApplication *app = S6ApplicationForBundleID(bundleID);
+    if (app && [app respondsToSelector:@selector(sandboxPath)]) {
+        NSString *sbPath = [app sandboxPath];
+        if (sbPath.length > 0) {
+            [paths addObject:[[sbPath stringByAppendingPathComponent:@"tmp"] stringByAppendingPathComponent:fname]];
+        }
+    }
+    [paths addObject:[@"/tmp" stringByAppendingPathComponent:fname]];
+    [paths addObject:[@"/var/tmp" stringByAppendingPathComponent:fname]];
+    [paths addObject:[@"/var/mobile/tmp" stringByAppendingPathComponent:fname]];
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *p in paths) {
+        if ([fm fileExistsAtPath:p]) {
+            NSDictionary *attrs = [fm attributesOfItemAtPath:p error:nil];
+            NSDate *mod = attrs ? [attrs objectForKey:NSFileModificationDate] : nil;
+            if (!mod || fabsf((float)[mod timeIntervalSinceNow]) <= (float)maxAgeSec) {
+                NSData *data = [NSData dataWithContentsOfFile:p];
+                if (data.length > 0) {
+                    UIImage *img = [UIImage imageWithData:data];
+                    if (img) return img;
+                }
+            }
+        }
+    }
+    return nil;
 }
 
 static UIImage *S6CaptureLiveScreenImage(void) {
@@ -1420,6 +1456,7 @@ typedef enum {
 @property (nonatomic, assign) CFAbsoluteTime lastSnapTime;
 @property (nonatomic, assign) UIInterfaceOrientation lastSnapOrientation;
 @property (nonatomic, assign) NSUInteger pendingOpenToken;
+@property (nonatomic, assign) BOOL waitingForCleanSnap;
 @property (nonatomic, strong) UIImage *cachedHomeBlur;
 + (S6Manager *)sharedManager;
 - (void)installHomeBarIfNeeded;
@@ -1433,6 +1470,7 @@ typedef enum {
 - (void)toggleSwitcherAnimated:(BOOL)animated;
 - (void)toggleSwitcherFromHomeButton;
 - (void)openSwitcherFromHomeButton;
+- (void)handleCleanAppSnapReady;
 - (void)openSwitcherAnimated:(BOOL)animated fromLiveCard:(UIView *)liveCard liveScreen:(UIImage *)liveScreen;
 - (void)openSwitcherAnimated:(BOOL)animated fromLiveCard:(UIView *)liveCard liveScreen:(UIImage *)liveScreen orientation:(UIInterfaceOrientation)orient preferPreSnap:(BOOL)preferPreSnap;
 - (void)dismissSwitcherToHome:(BOOL)goHome animated:(BOOL)animated;
@@ -1478,6 +1516,8 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
             [mgr showHomeBarForOrientation:UIInterfaceOrientationLandscapeLeft];
         } else if ([n isEqualToString:(__bridge NSString *)kS6NotifyHideBar]) {
             [mgr hideHomeBarAnimated:YES];
+        } else if ([n isEqualToString:(__bridge NSString *)kS6NotifyAppSnapReady]) {
+            [mgr handleCleanAppSnapReady];
         }
     };
     if ([NSThread isMainThread]) {
@@ -1506,7 +1546,7 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
         kS6NotifyOpenSwitcher, kS6NotifyOpenSwitcherLandR, kS6NotifyOpenSwitcherLandL,
         kS6NotifySwitchPrev, kS6NotifySwitchNext,
         kS6NotifyShowBar, kS6NotifyShowBarLandR, kS6NotifyShowBarLandL,
-        kS6NotifyHideBar
+        kS6NotifyHideBar, kS6NotifyAppSnapReady
     };
     size_t count = sizeof(names) / sizeof(names[0]);
     for (size_t i = 0; i < count; i++) {
@@ -2119,18 +2159,42 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
 - (void)openSwitcherFromHomeButton {
     if (S6IsDeviceLocked() || self.switcherView != nil) return;
     self.pendingOpenToken = self.pendingOpenToken + 1;
-    // If AssistiveTouch is active inside an app, wait ~0.42s for its 4-icon popup menu to finish
-    // collapsing back to the corner dot before capturing the screen -> clean app card!
-    if (S6FrontMostApplication() != nil && S6IsAssistiveTouchEnabled()) {
+    SBApplication *front = S6FrontMostApplication();
+    if (front != nil) {
+        // Ask foreground app to render its own clean UIWindow (0% AssistiveTouch menu or dot!)
+        self.waitingForCleanSnap = YES;
         NSUInteger tok = self.pendingOpenToken;
+        S6PostDarwin(kS6NotifyRequestAppSnap);
+
+        // Fallback timeout (~0.14s) for OpenGL games or frozen apps that don't reply
         __weak S6Manager *weakSelf = self;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.42 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.14 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             S6Manager *ss = weakSelf;
-            if (!ss || ss.pendingOpenToken != tok || ss.switcherView != nil || S6IsDeviceLocked()) return;
-            [ss openSwitcherAnimated:YES fromLiveCard:nil liveScreen:nil];
+            if (!ss || !ss.waitingForCleanSnap || ss.pendingOpenToken != tok || ss.switcherView != nil || S6IsDeviceLocked()) return;
+            ss.waitingForCleanSnap = NO;
+            [ss openSwitcherAnimated:YES fromLiveCard:nil liveScreen:nil orientation:S6CurrentSpringBoardOrientation() preferPreSnap:YES];
         });
     } else {
         [self openSwitcherAnimated:YES fromLiveCard:nil liveScreen:nil];
+    }
+}
+
+- (void)handleCleanAppSnapReady {
+    SBApplication *front = S6FrontMostApplication();
+    NSString *frontID = (front && [front respondsToSelector:@selector(displayIdentifier)]) ? [front displayIdentifier] : nil;
+    if (frontID.length > 0) {
+        UIImage *cleanImg = S6LoadCleanInAppSnapshot(frontID, 5.0);
+        if (cleanImg) {
+            S6CacheSnapshot(cleanImg, frontID);
+            self.lastSnapBundleID = frontID;
+            self.lastSnapTime = CFAbsoluteTimeGetCurrent();
+            self.lastSnapOrientation = S6CurrentSpringBoardOrientation();
+        }
+    }
+    if (self.waitingForCleanSnap && !self.switcherView && !S6IsDeviceLocked()) {
+        self.waitingForCleanSnap = NO;
+        self.pendingOpenToken = self.pendingOpenToken + 1;
+        [self openSwitcherAnimated:YES fromLiveCard:nil liveScreen:nil orientation:S6CurrentSpringBoardOrientation() preferPreSnap:YES];
     }
 }
 
@@ -2153,16 +2217,30 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
 
     UIImage *frontThumb = nil;
     if (frontID.length > 0) {
-        BOOL hasFreshPreSnap = (preferPreSnap &&
-                                self.lastSnapBundleID && [self.lastSnapBundleID isEqualToString:frontID] &&
-                                (CFAbsoluteTimeGetCurrent() - self.lastSnapTime) < 4.0 &&
-                                gSnapshotCache && [gSnapshotCache objectForKey:frontID] != nil);
-        if (hasFreshPreSnap) {
-            frontThumb = [gSnapshotCache objectForKey:frontID];
-        } else {
+        // 1. Check fresh clean in-app UIWindow snapshot first (zero AssistiveTouch!)
+        UIImage *cleanDisk = S6LoadCleanInAppSnapshot(frontID, 4.0);
+        if (cleanDisk) {
+            S6CacheSnapshot(cleanDisk, frontID);
+            self.lastSnapBundleID = frontID;
+            self.lastSnapTime = CFAbsoluteTimeGetCurrent();
+            self.lastSnapOrientation = orient;
+            frontThumb = cleanDisk;
+        }
+        // 2. Otherwise check fresh pre-captured cache
+        if (!frontThumb) {
+            BOOL hasFreshPreSnap = (preferPreSnap &&
+                                    self.lastSnapBundleID && [self.lastSnapBundleID isEqualToString:frontID] &&
+                                    (CFAbsoluteTimeGetCurrent() - self.lastSnapTime) < 4.0 &&
+                                    gSnapshotCache && [gSnapshotCache objectForKey:frontID] != nil);
+            if (hasFreshPreSnap) {
+                frontThumb = [gSnapshotCache objectForKey:frontID];
+            }
+        }
+        // 3. Fallback: live screen capture (used for OpenGL games)
+        if (!frontThumb) {
             UIImage *src = liveScreen ? liveScreen : S6CaptureLiveScreenImage();
             if (src) {
-                UIImage *thumb = S6OrientedDownscaleImage(src, orient, 1.5f);
+                UIImage *thumb = S6OrientedDownscaleImage(src, orient, 1.25f);
                 if (thumb) {
                     S6CacheSnapshot(thumb, frontID);
                     self.lastSnapBundleID = frontID;
@@ -2435,6 +2513,100 @@ static void S6PostOpenSwitcherForOrientation(UIInterfaceOrientation orient) {
 
 static S6AppGestureController *gAppGestureCtrl = nil;
 
+static BOOL S6LayerContainsOpenGL(CALayer *layer, int depth) {
+    if (!layer || depth > 8) return NO;
+    Class glCls = NSClassFromString(@"CAEAGLLayer");
+    if (glCls && [layer isKindOfClass:glCls]) return YES;
+    NSArray *subs = layer.sublayers;
+    for (CALayer *sub in subs) {
+        if (S6LayerContainsOpenGL(sub, depth + 1)) return YES;
+    }
+    return NO;
+}
+
+static BOOL S6WriteCleanAppSnapshot(UIInterfaceOrientation orient) {
+    UIWindow *kw = [UIApplication sharedApplication].keyWindow;
+    if (!kw || kw.bounds.size.width < 100.0f || kw.bounds.size.height < 100.0f) return NO;
+    if (S6LayerContainsOpenGL(kw.layer, 0)) return NO;
+
+    NSString *bid = [[NSBundle mainBundle] bundleIdentifier];
+    if (!bid || bid.length == 0) return NO;
+
+    BOOL isLand = UIInterfaceOrientationIsLandscape(orient);
+    CGSize outSize = isLand ? CGSizeMake(270.0f, 180.0f) : CGSizeMake(204.0f, 306.0f);
+    CGSize winSize = kw.bounds.size;
+
+    // Temporarily ensure identity transform during clean capture
+    CGAffineTransform savedT = kw.transform;
+    BOOL savedRaster = kw.layer.shouldRasterize;
+    BOOL needsReset = !CGAffineTransformIsIdentity(savedT);
+    if (needsReset) {
+        kw.layer.shouldRasterize = NO;
+        kw.transform = CGAffineTransformIdentity;
+    }
+
+    UIGraphicsBeginImageContextWithOptions(outSize, YES, 1.25f);
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (ctx) {
+        [[UIColor blackColor] setFill];
+        UIRectFill(CGRectMake(0.0f, 0.0f, outSize.width, outSize.height));
+
+        if (orient == UIInterfaceOrientationLandscapeRight) {
+            CGContextTranslateCTM(ctx, outSize.width * 0.5f, outSize.height * 0.5f);
+            CGContextRotateCTM(ctx, -(CGFloat)M_PI_2);
+            CGContextTranslateCTM(ctx, -outSize.height * 0.5f, -outSize.width * 0.5f);
+            CGContextScaleCTM(ctx, outSize.height / winSize.width, outSize.width / winSize.height);
+        } else if (orient == UIInterfaceOrientationLandscapeLeft) {
+            CGContextTranslateCTM(ctx, outSize.width * 0.5f, outSize.height * 0.5f);
+            CGContextRotateCTM(ctx, (CGFloat)M_PI_2);
+            CGContextTranslateCTM(ctx, -outSize.height * 0.5f, -outSize.width * 0.5f);
+            CGContextScaleCTM(ctx, outSize.height / winSize.width, outSize.width / winSize.height);
+        } else if (orient == UIInterfaceOrientationPortraitUpsideDown) {
+            CGContextTranslateCTM(ctx, outSize.width * 0.5f, outSize.height * 0.5f);
+            CGContextRotateCTM(ctx, (CGFloat)M_PI);
+            CGContextTranslateCTM(ctx, -outSize.width * 0.5f, -outSize.height * 0.5f);
+            CGContextScaleCTM(ctx, outSize.width / winSize.width, outSize.height / winSize.height);
+        } else {
+            CGContextScaleCTM(ctx, outSize.width / winSize.width, outSize.height / winSize.height);
+        }
+        [kw.layer renderInContext:ctx];
+    }
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+
+    if (needsReset) {
+        kw.transform = savedT;
+        kw.layer.shouldRasterize = savedRaster;
+    }
+
+    if (!img) return NO;
+    NSData *jpg = UIImageJPEGRepresentation(img, 0.80f);
+    if (!jpg || jpg.length == 0) return NO;
+
+    NSString *fname = [NSString stringWithFormat:@"s6_snap_%@.jpg", bid];
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:fname];
+    return [jpg writeToFile:path atomically:YES];
+}
+
+static void S6AppRequestSnapDarwinCallback(CFNotificationCenterRef center,
+                                           void *observer,
+                                           CFStringRef name,
+                                           const void *object,
+                                           CFDictionaryRef userInfo) {
+    void (^work)(void) = ^{
+        if ([UIApplication sharedApplication].applicationState != UIApplicationStateActive) return;
+        UIInterfaceOrientation orient = [UIApplication sharedApplication].statusBarOrientation;
+        if (S6WriteCleanAppSnapshot(orient)) {
+            S6PostDarwin(kS6NotifyAppSnapReady);
+        }
+    };
+    if ([NSThread isMainThread]) {
+        work();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), work);
+    }
+}
+
 static void S6AppRestoreDarwinCallback(CFNotificationCenterRef center,
                                        void *observer,
                                        CFStringRef name,
@@ -2469,6 +2641,12 @@ static void S6AppRestoreDarwinCallback(CFNotificationCenterRef center,
                                         (__bridge const void *)gAppGestureCtrl,
                                         S6AppRestoreDarwinCallback,
                                         kS6NotifyRestoreApp,
+                                        NULL,
+                                        CFNotificationSuspensionBehaviorDeliverImmediately);
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
+                                        (__bridge const void *)gAppGestureCtrl,
+                                        S6AppRequestSnapDarwinCallback,
+                                        kS6NotifyRequestAppSnap,
                                         NULL,
                                         CFNotificationSuspensionBehaviorDeliverImmediately);
     }
@@ -2626,9 +2804,7 @@ static void S6AppRestoreDarwinCallback(CFNotificationCenterRef center,
         self.lastTimestamp = t.timestamp;
         self.velX = 0.0f;
         self.velY = 0.0f;
-        // Capture full-screen unshrunk snapshot right on Began (0ms before any window shrink -> zero black bezel!)
-        S6PostCaptureForOrientation(orient);
-        // Let Began reach app so normal taps near bottom still work!
+        // Let Began reach app so normal taps near bottom still work with 0ms overhead!
         return NO;
     }
 
@@ -2660,6 +2836,10 @@ static void S6AppRestoreDarwinCallback(CFNotificationCenterRef center,
             if (dy >= 16.0f || (absX >= 20.0f && absX > fabsf((float)dy) * 1.25f)) {
                 self.committed = YES;
                 self.dragMode = (dy >= 16.0f && dy >= absX * 0.85f) ? S6DragModeVertical : S6DragModeHorizontal;
+                // Capture clean UIWindow snapshot synchronously BEFORE shrinking (zero black border, zero AssistiveTouch!)
+                if (!S6WriteCleanAppSnapshot(self.dragOrientation)) {
+                    S6PostCaptureForOrientation(self.dragOrientation);
+                }
                 S6PostShowBarForOrientation(self.dragOrientation);
                 [self cancelAppTouch:t event:event];
                 [self beginWindowTransformIfPossible];
@@ -2794,5 +2974,9 @@ static void S6AppRestoreDarwinCallback(CFNotificationCenterRef center,
         %init(SpringBoardGroup);
     } else {
         %init(AppGestureGroup);
+        // Initialize Darwin snap/restore observers right after app finishes booting!
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [S6AppGestureController shared];
+        });
     }
 }
