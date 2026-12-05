@@ -1,0 +1,128 @@
+name: Build Switcher6 (iOS 6 armv7)
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential fakeroot git perl curl xz-utils unzip libtinfo5 dpkg python3
+
+      - name: Setup Theos, Linux iOS Toolchain & iPhoneOS 10.3 SDK
+        run: |
+          THEOS="$HOME/theos"
+          echo "THEOS=$THEOS" >> $GITHUB_ENV
+
+          # 1. Clone Theos
+          git clone --recursive --depth=1 https://github.com/theos/theos.git "$THEOS"
+
+          # 2. Download and extract official Linux iOS toolchain into $THEOS/toolchain/linux/iphone
+          mkdir -p "$THEOS/toolchain" /tmp/tc_extract
+          curl -fSL "https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-x86_64.tar.xz" -o /tmp/toolchain.tar.xz
+          tar -xf /tmp/toolchain.tar.xz -C /tmp/tc_extract
+          if [ -d /tmp/tc_extract/linux/iphone ]; then
+            mkdir -p "$THEOS/toolchain/linux"
+            mv /tmp/tc_extract/linux/iphone "$THEOS/toolchain/linux/iphone"
+          elif [ -d /tmp/tc_extract/bin ]; then
+            mkdir -p "$THEOS/toolchain/linux/iphone"
+            cp -a /tmp/tc_extract/. "$THEOS/toolchain/linux/iphone/"
+          else
+            CLANG_BIN="$(find /tmp/tc_extract -maxdepth 4 -type f -name clang | head -n 1 || true)"
+            TC_ROOT="$(dirname "$(dirname "$CLANG_BIN")")"
+            mkdir -p "$THEOS/toolchain/linux/iphone"
+            cp -a "$TC_ROOT"/. "$THEOS/toolchain/linux/iphone/"
+          fi
+          rm -rf /tmp/toolchain.tar.xz /tmp/tc_extract
+
+          # Ensure ldid is available for signing armv7 dylibs
+          mkdir -p "$THEOS/toolchain/linux/iphone/bin"
+          if ! command -v ldid >/dev/null 2>&1 && [ ! -x "$THEOS/toolchain/linux/iphone/bin/ldid" ]; then
+            curl -fSL "https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_linux_x86_64" -o "$THEOS/toolchain/linux/iphone/bin/ldid"
+            chmod +x "$THEOS/toolchain/linux/iphone/bin/ldid"
+          fi
+
+          # 3. Sparse-checkout iPhoneOS10.3.sdk (32-bit armv7 + iOS 6.0 min target)
+          git clone --depth=1 --filter=blob:none --sparse https://github.com/theos/sdks.git /tmp/sdks
+          cd /tmp/sdks
+          git sparse-checkout set iPhoneOS10.3.sdk
+          mkdir -p "$THEOS/sdks"
+          mv /tmp/sdks/iPhoneOS10.3.sdk "$THEOS/sdks/"
+          rm -rf /tmp/sdks
+
+          # 4. Patch missing 32-bit armv7 runtime symbols into iPhoneOS10.3.sdk .tbd stubs
+          python3 - << 'PYEOF'
+          import os, re
+
+          sdk = os.path.expanduser("~/theos/sdks/iPhoneOS10.3.sdk")
+
+          def inject_symbols(rel_path, extra_syms):
+              p = os.path.join(sdk, rel_path)
+              if not os.path.exists(p):
+                  print("Skip missing:", p)
+                  return
+              real_p = os.path.realpath(p)
+              txt = open(real_p, "r", encoding="utf-8").read()
+              missing = [s for s in extra_syms if s not in txt]
+              if not missing:
+                  print("Already present in:", real_p)
+                  return
+              ins_inline = ", ".join(missing) + ", "
+              new_txt, count = re.subn(r'(symbols:\s*\[\s*)', lambda m: m.group(1) + ins_inline, txt)
+              if count == 0:
+                  ins_block = "".join(f"\n      - {s}" for s in missing)
+                  new_txt, count = re.subn(r'(symbols:\s*)', lambda m: m.group(1) + ins_block, txt)
+              if count > 0:
+                  open(real_p, "w", encoding="utf-8").write(new_txt)
+                  print(f"Patched {missing} into {real_p} ({count} blocks)")
+              else:
+                  print("WARN: no symbols block in", real_p)
+
+          inject_symbols("usr/lib/libobjc.tbd", [
+              "_objc_msgSend_stret",
+              "_objc_msgSendSuper_stret",
+              "_objc_msgSendSuper2_stret",
+          ])
+          inject_symbols("usr/lib/system/libunwind.tbd", [
+              "__Unwind_SjLj_Register",
+              "__Unwind_SjLj_Resume",
+              "__Unwind_SjLj_Unregister",
+              "__Unwind_SjLj_RaiseException",
+          ])
+          inject_symbols("usr/lib/libstdc++.tbd", [
+              "___gxx_personality_sj0",
+          ])
+          inject_symbols("usr/lib/libc++abi.tbd", [
+              "___gxx_personality_sj0",
+          ])
+          PYEOF
+
+      - name: Build Switcher6 (.deb)
+        run: |
+          DIR="."
+          [ -d "Switcher6" ] && [ -f "Switcher6/Makefile" ] && DIR="Switcher6"
+          cd "$DIR"
+          make clean
+          make package FINALPACKAGE=1 TARGET=iphone:clang:10.3:6.0 THEOS_PACKAGE_COMPRESS=gzip
+          ar t packages/*.deb
+
+      - name: Collect .deb files
+        run: |
+          mkdir -p dist
+          find . -path "*/packages/*.deb" -exec cp {} dist/ \;
+          ls -lh dist/
+
+      - name: Upload .deb Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Switcher6-deb
+          path: dist/*.deb
