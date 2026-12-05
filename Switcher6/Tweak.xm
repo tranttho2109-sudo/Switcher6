@@ -6,7 +6,7 @@
 #import <signal.h>
 
 // ============================================================================
-// Switcher6 v1.2.5 — 60 FPS Fluid iPhone X Gestures + Card App Switcher
+// Switcher6 v1.2.6 — 60 FPS Fluid iPhone X Gestures + Card App Switcher
 // Built for iPhone 4S (iOS 6, armv7, 512MB RAM, PowerVR SGX543):
 // - GPU-rasterized live in-app drag (1x texture bake -> locked 60 FPS on SGX543!)
 // - Fluid modern iOS cubic-bezier curves + async off-screen snapshot decoding
@@ -105,17 +105,39 @@ static BOOL gSwitcherLaunchingApp = NO;
 // ============================================================================
 // Safe SpringBoard Runtime Helpers (100% respondsToSelector-guarded)
 // ============================================================================
+typedef Boolean (*S6AXSBoolFunc)(void);
+
 static BOOL S6IsAssistiveTouchEnabled(void) {
+    // 1. Primary: query iOS 6 libAccessibility runtime directly (_AXSAssistiveTouchEnabled)
+    static S6AXSBoolFunc sAXSFn = NULL;
+    static BOOL sLookedUpAXS = NO;
+    if (!sLookedUpAXS) {
+        sLookedUpAXS = YES;
+        void *h = dlopen("/usr/lib/libAccessibility.dylib", RTLD_LAZY);
+        if (h) {
+            sAXSFn = (S6AXSBoolFunc)dlsym(h, "_AXSAssistiveTouchEnabled");
+            if (!sAXSFn) sAXSFn = (S6AXSBoolFunc)dlsym(h, "AXSAssistiveTouchEnabled");
+        }
+        if (!sAXSFn) sAXSFn = (S6AXSBoolFunc)dlsym(RTLD_DEFAULT, "_AXSAssistiveTouchEnabled");
+    }
+    if (sAXSFn) {
+        if (sAXSFn()) return YES;
+    }
+
+    // 2. Fallback: Accessibility preferences plist
     CFPreferencesAppSynchronize(CFSTR("com.apple.Accessibility"));
     Boolean valid = false;
     Boolean val = CFPreferencesGetAppBooleanValue(CFSTR("AssistiveTouchEnabled"),
                                                   CFSTR("com.apple.Accessibility"),
                                                   &valid);
-    if (valid) return (val ? YES : NO);
+    if (valid && val) return YES;
+
     NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Library/Preferences/com.apple.Accessibility.plist"];
-    id v = d ? [d objectForKey:@"AssistiveTouchEnabled"] : nil;
-    if (v && [v respondsToSelector:@selector(boolValue)]) {
-        return [v boolValue];
+    if (d) {
+        id v1 = [d objectForKey:@"AssistiveTouchEnabled"];
+        if (v1 && [v1 respondsToSelector:@selector(boolValue)] && [v1 boolValue]) return YES;
+        id v2 = [d objectForKey:@"AssistiveTouchEnabledByiTunes"];
+        if (v2 && [v2 respondsToSelector:@selector(boolValue)] && [v2 boolValue]) return YES;
     }
     return NO;
 }
@@ -2097,12 +2119,12 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
 - (void)openSwitcherFromHomeButton {
     if (S6IsDeviceLocked() || self.switcherView != nil) return;
     self.pendingOpenToken = self.pendingOpenToken + 1;
-    // If AssistiveTouch is active inside an app, wait ~0.26s for its popup menu to collapse
-    // before capturing the screen so AssistiveTouch buttons are never burned into the app card!
+    // If AssistiveTouch is active inside an app, wait ~0.42s for its 4-icon popup menu to finish
+    // collapsing back to the corner dot before capturing the screen -> clean app card!
     if (S6FrontMostApplication() != nil && S6IsAssistiveTouchEnabled()) {
         NSUInteger tok = self.pendingOpenToken;
         __weak S6Manager *weakSelf = self;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.26 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.42 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             S6Manager *ss = weakSelf;
             if (!ss || ss.pendingOpenToken != tok || ss.switcherView != nil || S6IsDeviceLocked()) return;
             [ss openSwitcherAnimated:YES fromLiveCard:nil liveScreen:nil];
