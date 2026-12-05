@@ -1,6 +1,6 @@
 Package: com.solidglass.switcher6
 Name: Switcher6
-Version: 1.0.0
+Version: 1.1.1
 Architecture: iphoneos-arm
 Description: iPhone X-style floating Home Bar gestures (swipe up to Home, swipe up and hold for Liquid Glass card App Switcher, swipe left/right to switch apps, swipe cards up to close) for iOS 6.
 Maintainer: SolidGlass26

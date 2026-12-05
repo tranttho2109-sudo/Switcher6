@@ -6,14 +6,24 @@
 #import <signal.h>
 
 // ============================================================================
-// Switcher6 v1.0.0 — iPhone X Home Bar Gestures + Liquid Glass Card Switcher
+// Switcher6 v1.1.1 — iPhone X Home Bar Gestures + Liquid Glass Card Switcher
 // Built for iPhone 4S (iOS 6, armv7, 512MB RAM, PowerVR SGX543):
-// - Translucent white floating Home Bar at bottom edge (fits under LiquidGlassDock6)
-// - Swipe up fast from Home Bar -> interactive card shrink & close to Home
-// - Swipe up & pause (or double-click Home) -> Liquid Glass Card App Switcher
-// - Swipe left/right on Home Bar -> quick switch between recent apps
+// - Auto-hiding translucent Home Bar (hidden when idle so it never blocks UI;
+//   fades in smoothly only while swiping the bottom edge!)
+// - Works inside ALL apps (UIKit sendEvent: + Darwin IPC) AND on Home Screen!
+// - Swipe up fast from bottom edge -> interactive shrink & close to Home
+// - Swipe up & pause (or double-click Home) -> clean borderless Card Switcher
+// - Swipe left/right on bottom edge -> quick switch between recent apps
 // - Swipe card up -> kill app; Clear All glass pill -> close all apps cleanly
 // ============================================================================
+
+static CFStringRef const kS6NotifyCaptureSnap  = CFSTR("com.solidglass.switcher6.captureSnap");
+static CFStringRef const kS6NotifyGoHome       = CFSTR("com.solidglass.switcher6.goHome");
+static CFStringRef const kS6NotifyOpenSwitcher = CFSTR("com.solidglass.switcher6.openSwitcher");
+static CFStringRef const kS6NotifySwitchPrev   = CFSTR("com.solidglass.switcher6.switchPrev");
+static CFStringRef const kS6NotifySwitchNext   = CFSTR("com.solidglass.switcher6.switchNext");
+static CFStringRef const kS6NotifyShowBar      = CFSTR("com.solidglass.switcher6.showBar");
+static CFStringRef const kS6NotifyHideBar      = CFSTR("com.solidglass.switcher6.hideBar");
 
 @interface SBIcon : NSObject
 - (UIImage *)getIconImage:(int)format;
@@ -511,8 +521,6 @@ static UIImage *S6BlurredSpringBoardBackdrop(void) {
 @property (nonatomic, strong) UIView *cardFrameView;
 @property (nonatomic, strong) UIImageView *previewImageView;
 @property (nonatomic, strong) UIView *placeholderContainer;
-@property (nonatomic, strong) CAGradientLayer *glassRimGradient;
-@property (nonatomic, strong) CALayer *innerRimLayer;
 @property (nonatomic, strong) UITapGestureRecognizer *tapGesture;
 @property (nonatomic, strong) UIPanGestureRecognizer *killPanGesture;
 @property (nonatomic, assign) BOOL isBeingKilled;
@@ -602,24 +610,7 @@ static UIImage *S6BlurredSpringBoardBackdrop(void) {
             [clipBox addSubview:self.placeholderContainer];
         }
 
-        // Liquid Glass outer & inner rim highlights (matching LiquidGlassDock6/Folders6!)
-        self.glassRimGradient = [CAGradientLayer layer];
-        self.glassRimGradient.frame = self.cardFrameView.bounds;
-        self.glassRimGradient.cornerRadius = radius;
-        self.glassRimGradient.backgroundColor = [UIColor clearColor].CGColor;
-        self.glassRimGradient.borderColor = [UIColor colorWithWhite:1.0f alpha:0.50f].CGColor;
-        self.glassRimGradient.borderWidth = 1.0f;
-        [self.cardFrameView.layer addSublayer:self.glassRimGradient];
-
-        self.innerRimLayer = [CALayer layer];
-        self.innerRimLayer.frame = CGRectInset(self.cardFrameView.bounds, 1.0f, 1.0f);
-        self.innerRimLayer.cornerRadius = radius - 1.0f;
-        self.innerRimLayer.backgroundColor = [UIColor clearColor].CGColor;
-        self.innerRimLayer.borderColor = [UIColor colorWithWhite:1.0f alpha:0.18f].CGColor;
-        self.innerRimLayer.borderWidth = 1.0f;
-        [self.cardFrameView.layer addSublayer:self.innerRimLayer];
-
-        // Rasterize card into a single GPU texture for locked 60 FPS scrolling!
+        // Clean borderless rounded cards (no white border) — rasterize for locked 60 FPS!
         self.layer.shouldRasterize = YES;
         self.layer.rasterizationScale = [UIScreen mainScreen].scale;
 
@@ -1172,17 +1163,59 @@ typedef enum {
 @property (nonatomic, strong) UIImageView *dragNeighborCardView;
 @property (nonatomic, copy) NSString *dragNeighborBundleID;
 @property (nonatomic, strong) NSTimer *holdTimer;
+@property (nonatomic, strong) NSTimer *barAutoHideTimer;
 @property (nonatomic, assign) BOOL homeBarInstalled;
+@property (nonatomic, assign) BOOL darwinRegistered;
+@property (nonatomic, copy) NSString *lastSnapBundleID;
+@property (nonatomic, assign) CFAbsoluteTime lastSnapTime;
 + (S6Manager *)sharedManager;
 - (void)installHomeBarIfNeeded;
+- (void)registerDarwinObserversIfNeeded;
 - (void)refreshHomeBarAppearance;
+- (void)showHomeBarTemporarily;
+- (void)hideHomeBarAnimated:(BOOL)animated;
 - (void)hideHomeBarForLock:(BOOL)locked;
 - (BOOL)isSwitcherOpen;
 - (void)toggleSwitcherAnimated:(BOOL)animated;
 - (void)openSwitcherAnimated:(BOOL)animated fromLiveCard:(UIView *)liveCard liveScreen:(UIImage *)liveScreen;
 - (void)dismissSwitcherToHome:(BOOL)goHome animated:(BOOL)animated;
 - (void)captureCurrentAppSnapshotIfNeeded;
+- (void)handleRemoteGoHome;
+- (void)handleRemoteOpenSwitcher;
+- (void)handleRemoteSwitchRelative:(NSInteger)delta;
 @end
+
+static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
+                                         void *observer,
+                                         CFStringRef name,
+                                         const void *object,
+                                         CFDictionaryRef userInfo) {
+    if (!name) return;
+    NSString *n = (__bridge NSString *)name;
+    void (^work)(void) = ^{
+        S6Manager *mgr = [S6Manager sharedManager];
+        if ([n isEqualToString:(__bridge NSString *)kS6NotifyCaptureSnap]) {
+            [mgr captureCurrentAppSnapshotIfNeeded];
+        } else if ([n isEqualToString:(__bridge NSString *)kS6NotifyGoHome]) {
+            [mgr handleRemoteGoHome];
+        } else if ([n isEqualToString:(__bridge NSString *)kS6NotifyOpenSwitcher]) {
+            [mgr handleRemoteOpenSwitcher];
+        } else if ([n isEqualToString:(__bridge NSString *)kS6NotifySwitchPrev]) {
+            [mgr handleRemoteSwitchRelative:1];
+        } else if ([n isEqualToString:(__bridge NSString *)kS6NotifySwitchNext]) {
+            [mgr handleRemoteSwitchRelative:-1];
+        } else if ([n isEqualToString:(__bridge NSString *)kS6NotifyShowBar]) {
+            [mgr showHomeBarTemporarily];
+        } else if ([n isEqualToString:(__bridge NSString *)kS6NotifyHideBar]) {
+            [mgr hideHomeBarAnimated:YES];
+        }
+    };
+    if ([NSThread isMainThread]) {
+        work();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), work);
+    }
+}
 
 @implementation S6Manager
 
@@ -1193,7 +1226,28 @@ typedef enum {
     return gSwitcherManager;
 }
 
+- (void)registerDarwinObserversIfNeeded {
+    if (self.darwinRegistered) return;
+    self.darwinRegistered = YES;
+    CFNotificationCenterRef nc = CFNotificationCenterGetDarwinNotifyCenter();
+    CFNotificationCenterAddObserver(nc, (__bridge const void *)self, S6DarwinNotificationCallback,
+                                    kS6NotifyCaptureSnap, NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+    CFNotificationCenterAddObserver(nc, (__bridge const void *)self, S6DarwinNotificationCallback,
+                                    kS6NotifyGoHome, NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+    CFNotificationCenterAddObserver(nc, (__bridge const void *)self, S6DarwinNotificationCallback,
+                                    kS6NotifyOpenSwitcher, NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+    CFNotificationCenterAddObserver(nc, (__bridge const void *)self, S6DarwinNotificationCallback,
+                                    kS6NotifySwitchPrev, NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+    CFNotificationCenterAddObserver(nc, (__bridge const void *)self, S6DarwinNotificationCallback,
+                                    kS6NotifySwitchNext, NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+    CFNotificationCenterAddObserver(nc, (__bridge const void *)self, S6DarwinNotificationCallback,
+                                    kS6NotifyShowBar, NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+    CFNotificationCenterAddObserver(nc, (__bridge const void *)self, S6DarwinNotificationCallback,
+                                    kS6NotifyHideBar, NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+}
+
 - (void)installHomeBarIfNeeded {
+    [self registerDarwinObserversIfNeeded];
     if (self.homeBarInstalled) return;
     CGRect screenBounds = [UIScreen mainScreen].bounds;
     if (screenBounds.size.width < 100.0f || screenBounds.size.height < 100.0f) return;
@@ -1202,9 +1256,9 @@ typedef enum {
     CGFloat w = screenBounds.size.width;
     CGFloat h = screenBounds.size.height;
 
-    // Slim 14pt bottom touch strip centered (leaves far-left & far-right 40pt corners free)
-    CGFloat barWinH = 14.0f;
-    CGFloat barWinX = 40.0f;
+    // 18pt bottom touch strip centered (fits under LiquidGlassDock6, leaves corners free)
+    CGFloat barWinH = 18.0f;
+    CGFloat barWinX = 36.0f;
     CGFloat barWinW = w - barWinX * 2.0f;
 
     self.homeBarWindow = [[UIWindow alloc] initWithFrame:CGRectMake(barWinX, h - barWinH, barWinW, barWinH)];
@@ -1226,6 +1280,7 @@ typedef enum {
     self.homeBarPill.layer.shadowRadius = 2.0f;
     self.homeBarPill.layer.shadowOffset = CGSizeMake(0.0f, 0.5f);
     self.homeBarPill.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self.homeBarPill.bounds cornerRadius:pillH * 0.5f].CGPath;
+    self.homeBarPill.alpha = 0.0f;
     self.homeBarPill.userInteractionEnabled = NO;
     [self.homeBarWindow addSubview:self.homeBarPill];
 
@@ -1238,18 +1293,58 @@ typedef enum {
     [self refreshHomeBarAppearance];
 }
 
+- (void)invalidateBarAutoHideTimer {
+    if (self.barAutoHideTimer) {
+        [self.barAutoHideTimer invalidate];
+        self.barAutoHideTimer = nil;
+    }
+}
+
+- (void)showHomeBarTemporarily {
+    if (!self.homeBarWindow || S6IsDeviceLocked() || self.switcherView != nil) return;
+    self.homeBarWindow.hidden = NO;
+    [self invalidateBarAutoHideTimer];
+    [UIView animateWithDuration:0.12 animations:^{
+        self.homeBarPill.alpha = 0.86f;
+    }];
+    // Failsafe auto-hide so Home Bar can never stay stuck visible over app content
+    self.barAutoHideTimer = [NSTimer scheduledTimerWithTimeInterval:0.95
+                                                             target:self
+                                                           selector:@selector(onBarAutoHideTimerFired)
+                                                           userInfo:nil
+                                                            repeats:NO];
+}
+
+- (void)onBarAutoHideTimerFired {
+    [self invalidateBarAutoHideTimer];
+    [self hideHomeBarAnimated:YES];
+}
+
+- (void)hideHomeBarAnimated:(BOOL)animated {
+    [self invalidateBarAutoHideTimer];
+    if (!self.homeBarPill) return;
+    if (!animated) {
+        self.homeBarPill.alpha = 0.0f;
+        return;
+    }
+    [UIView animateWithDuration:0.25 animations:^{
+        self.homeBarPill.alpha = 0.0f;
+    }];
+}
+
 - (void)refreshHomeBarAppearance {
     if (!self.homeBarWindow) return;
     if (S6IsDeviceLocked() || self.switcherView != nil) {
+        [self invalidateBarAutoHideTimer];
+        self.homeBarPill.alpha = 0.0f;
         self.homeBarWindow.hidden = YES;
         return;
     }
     self.homeBarWindow.hidden = NO;
     BOOL inApp = (S6FrontMostApplication() != nil);
-    CGFloat targetAlpha = inApp ? 0.86f : 0.54f;
-    [UIView animateWithDuration:0.18 animations:^{
-        self.homeBarPill.alpha = targetAlpha;
-    }];
+    self.homeBarWindow.userInteractionEnabled = !inApp;
+    // Stay hidden when idle so bottom tab bars / content are never covered!
+    [self hideHomeBarAnimated:YES];
 }
 
 - (void)hideHomeBarForLock:(BOOL)locked {
@@ -1277,7 +1372,54 @@ typedef enum {
         UIImage *thumb = S6DownscaleImage(live, CGSizeMake(204.0f, 306.0f), 1.5f);
         if (thumb) {
             S6CacheSnapshot(thumb, bid);
+            self.lastSnapBundleID = bid;
+            self.lastSnapTime = CFAbsoluteTimeGetCurrent();
         }
+    }
+}
+
+- (void)handleRemoteGoHome {
+    if (S6IsDeviceLocked()) return;
+    if (self.switcherView) {
+        [self dismissSwitcherToHome:YES animated:YES];
+        return;
+    }
+    if (S6FrontMostApplication() != nil) {
+        S6GoToHomeScreen();
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self refreshHomeBarAppearance];
+        });
+    }
+}
+
+- (void)handleRemoteOpenSwitcher {
+    if (S6IsDeviceLocked()) return;
+    [self installHomeBarIfNeeded];
+    if (!self.switcherView) {
+        [self openSwitcherAnimated:YES fromLiveCard:nil liveScreen:nil];
+    }
+}
+
+- (void)handleRemoteSwitchRelative:(NSInteger)delta {
+    if (S6IsDeviceLocked() || self.switcherView != nil) return;
+    NSArray *ids = S6RecentBundleIdentifiers();
+    if (ids.count < 2) return;
+
+    SBApplication *front = S6FrontMostApplication();
+    NSString *frontID = (front && [front respondsToSelector:@selector(displayIdentifier)]) ? [front displayIdentifier] : nil;
+    NSUInteger curIdx = (frontID.length > 0) ? [ids indexOfObject:frontID] : 0;
+    if (curIdx == NSNotFound) curIdx = 0;
+
+    NSInteger targetIdx = (NSInteger)curIdx + delta;
+    if (targetIdx < 0 || targetIdx >= (NSInteger)ids.count) return;
+
+    NSString *targetID = [ids objectAtIndex:(NSUInteger)targetIdx];
+    SBApplication *targetApp = S6ApplicationForBundleID(targetID);
+    if (targetApp) {
+        S6ActivateApplication(targetApp);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.30 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self refreshHomeBarAppearance];
+        });
     }
 }
 
@@ -1313,7 +1455,9 @@ typedef enum {
 
 - (void)cancelDragImmediate {
     [self clearDragViews];
+    [self invalidateBarAutoHideTimer];
     self.homeBarPill.transform = CGAffineTransformIdentity;
+    self.homeBarPill.alpha = 0.0f;
 }
 
 - (void)ensureOverlayWindow {
@@ -1479,8 +1623,9 @@ typedef enum {
 
     if (pan.state == UIGestureRecognizerStateEnded || pan.state == UIGestureRecognizerStateCancelled) {
         [self invalidateHoldTimer];
-        [UIView animateWithDuration:0.18 animations:^{
+        [UIView animateWithDuration:0.22 animations:^{
             self.homeBarPill.transform = CGAffineTransformIdentity;
+            self.homeBarPill.alpha = 0.0f;
         }];
 
         // On Home Screen: swipe up -> open Switcher, swipe right -> resume last app
@@ -1655,10 +1800,19 @@ typedef enum {
     NSString *frontID = (front && [front respondsToSelector:@selector(displayIdentifier)]) ? [front displayIdentifier] : nil;
 
     if (frontID.length > 0) {
-        UIImage *src = liveScreen ? liveScreen : S6CaptureLiveScreenImage();
-        if (src) {
-            UIImage *thumb = S6DownscaleImage(src, CGSizeMake(204.0f, 306.0f), 1.5f);
-            if (thumb) S6CacheSnapshot(thumb, frontID);
+        BOOL hasFreshPreSnap = (self.lastSnapBundleID && [self.lastSnapBundleID isEqualToString:frontID] &&
+                                (CFAbsoluteTimeGetCurrent() - self.lastSnapTime) < 3.0 &&
+                                gSnapshotCache && [gSnapshotCache objectForKey:frontID] != nil);
+        if (!hasFreshPreSnap) {
+            UIImage *src = liveScreen ? liveScreen : S6CaptureLiveScreenImage();
+            if (src) {
+                UIImage *thumb = S6DownscaleImage(src, CGSizeMake(204.0f, 306.0f), 1.5f);
+                if (thumb) {
+                    S6CacheSnapshot(thumb, frontID);
+                    self.lastSnapBundleID = frontID;
+                    self.lastSnapTime = CFAbsoluteTimeGetCurrent();
+                }
+            }
         }
     }
 
@@ -1671,6 +1825,8 @@ typedef enum {
     }
 
     [self ensureOverlayWindow];
+    [self invalidateBarAutoHideTimer];
+    self.homeBarPill.alpha = 0.0f;
     self.homeBarPill.transform = CGAffineTransformIdentity;
     self.homeBarWindow.hidden = YES;
 
@@ -1711,10 +1867,13 @@ typedef enum {
 // ============================================================================
 // Safe iOS 6 SpringBoard Hooks (Zero Safe Mode, Replaces Double-Tap Switcher)
 // ============================================================================
+%group SpringBoardGroup
+
 %hook SpringBoard
 
 - (void)applicationDidFinishLaunching:(id)application {
     %orig;
+    [[S6Manager sharedManager] registerDarwinObserversIfNeeded];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [[S6Manager sharedManager] installHomeBarIfNeeded];
     });
@@ -1822,3 +1981,350 @@ typedef enum {
 }
 
 %end
+
+%end
+
+// ============================================================================
+// In-App Bottom-Edge Home Bar Gesture Engine (Works in EVERY Foreground App!)
+// Captures bottom-edge swipe up / hold / swipe left-right via UIApplication
+// sendEvent:, animates live app window at 60 FPS, and signals SpringBoard
+// via sandbox-safe Darwin notifications (zero dead tap zone for tab bars!).
+// ============================================================================
+static void S6PostDarwin(CFStringRef name) {
+    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), name, NULL, NULL, TRUE);
+}
+
+@interface S6AppGestureController : NSObject
+@property (nonatomic, assign) BOOL tracking;
+@property (nonatomic, assign) BOOL committed;
+@property (nonatomic, assign) BOOL holdFired;
+@property (nonatomic, assign) S6DragMode dragMode;
+@property (nonatomic, assign) CGPoint startPoint;
+@property (nonatomic, assign) CGPoint lastPoint;
+@property (nonatomic, assign) NSTimeInterval lastTimestamp;
+@property (nonatomic, assign) CGFloat velX;
+@property (nonatomic, assign) CGFloat velY;
+@property (nonatomic, strong) UITouch *trackedTouch;
+@property (nonatomic, strong) NSTimer *holdTimer;
+@property (nonatomic, weak) UIWindow *transformedWindow;
+@property (nonatomic, assign) BOOL hasSavedWindowState;
+@property (nonatomic, assign) CGAffineTransform savedTransform;
+@property (nonatomic, assign) BOOL savedClips;
+@property (nonatomic, assign) CGFloat savedCornerRadius;
++ (S6AppGestureController *)shared;
+- (BOOL)handleEvent:(UIEvent *)event;
+- (void)restoreWindowAnimated:(BOOL)animated;
+@end
+
+static S6AppGestureController *gAppGestureCtrl = nil;
+
+@implementation S6AppGestureController
+
++ (S6AppGestureController *)shared {
+    if (!gAppGestureCtrl) {
+        gAppGestureCtrl = [[S6AppGestureController alloc] init];
+        [[NSNotificationCenter defaultCenter] addObserver:gAppGestureCtrl
+                                                 selector:@selector(onAppWillResignOrBg)
+                                                     name:UIApplicationWillResignActiveNotification
+                                                   object:nil];
+        [[NSNotificationCenter defaultCenter] addObserver:gAppGestureCtrl
+                                                 selector:@selector(onAppWillResignOrBg)
+                                                     name:UIApplicationDidEnterBackgroundNotification
+                                                   object:nil];
+    }
+    return gAppGestureCtrl;
+}
+
+- (void)onAppWillResignOrBg {
+    [self invalidateHoldTimer];
+    self.tracking = NO;
+    self.committed = NO;
+    self.holdFired = NO;
+    self.trackedTouch = nil;
+    [self restoreWindowAnimated:NO];
+}
+
+- (void)invalidateHoldTimer {
+    if (self.holdTimer) {
+        [self.holdTimer invalidate];
+        self.holdTimer = nil;
+    }
+}
+
+- (void)beginWindowTransformIfPossible {
+    if (self.hasSavedWindowState) return;
+    UIWindow *kw = [UIApplication sharedApplication].keyWindow;
+    if (!kw || kw.windowLevel >= UIWindowLevelStatusBar) return;
+    if (!CGAffineTransformIsIdentity(kw.transform)) return;
+
+    self.transformedWindow = kw;
+    self.savedTransform = kw.transform;
+    self.savedClips = kw.clipsToBounds;
+    self.savedCornerRadius = kw.layer.cornerRadius;
+    self.hasSavedWindowState = YES;
+    kw.clipsToBounds = YES;
+}
+
+- (void)restoreWindowAnimated:(BOOL)animated {
+    if (!self.hasSavedWindowState) return;
+    UIWindow *kw = self.transformedWindow;
+    CGAffineTransform origT = self.savedTransform;
+    BOOL origClips = self.savedClips;
+    CGFloat origRadius = self.savedCornerRadius;
+
+    self.hasSavedWindowState = NO;
+    self.transformedWindow = nil;
+    if (!kw) return;
+
+    if (!animated) {
+        kw.transform = origT;
+        kw.layer.cornerRadius = origRadius;
+        kw.clipsToBounds = origClips;
+        return;
+    }
+
+    [UIView animateWithDuration:0.18
+                          delay:0.0
+                        options:UIViewAnimationOptionCurveEaseOut
+                     animations:^{
+        kw.transform = origT;
+        kw.layer.cornerRadius = origRadius;
+    } completion:^(BOOL finished) {
+        kw.clipsToBounds = origClips;
+    }];
+}
+
+- (void)scheduleSilentRestore {
+    __weak S6AppGestureController *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.32 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        S6AppGestureController *ss = weakSelf;
+        if (ss && !ss.tracking) {
+            [ss restoreWindowAnimated:NO];
+        }
+    });
+}
+
+- (void)cancelAppTouch:(UITouch *)touch event:(UIEvent *)event {
+    if (!touch) return;
+    NSArray *grs = [NSArray arrayWithArray:touch.gestureRecognizers];
+    for (UIGestureRecognizer *gr in grs) {
+        if (gr.enabled) {
+            gr.enabled = NO;
+            gr.enabled = YES;
+        }
+    }
+    UIView *v = touch.view;
+    while (v) {
+        if ([v isKindOfClass:[UIControl class]]) {
+            [(UIControl *)v cancelTrackingWithEvent:event];
+            break;
+        }
+        v = v.superview;
+    }
+}
+
+- (void)onHoldTimerFired {
+    [self invalidateHoldTimer];
+    if (!self.tracking || !self.committed || self.holdFired || self.dragMode != S6DragModeVertical) return;
+    self.holdFired = YES;
+    S6PostDarwin(kS6NotifyOpenSwitcher);
+    [self scheduleSilentRestore];
+}
+
+// Returns YES if event should be swallowed (NOT forwarded to app)
+- (BOOL)handleEvent:(UIEvent *)event {
+    if (!event || event.type != UIEventTypeTouches) return NO;
+    NSSet *touches = [event allTouches];
+    if (!touches || touches.count == 0) return NO;
+
+    // If not tracking yet, check for single-finger touch starting on bottom Home Bar edge
+    if (!self.tracking) {
+        if (touches.count != 1) return NO;
+        UITouch *t = [touches anyObject];
+        if (!t || t.phase != UITouchPhaseBegan) return NO;
+
+        UIWindow *tw = t.window;
+        if (!tw || tw.windowLevel >= UIWindowLevelStatusBar) return NO;
+        CGRect wb = tw.bounds;
+        if (wb.size.height < 300.0f || wb.size.width < 200.0f) return NO;
+
+        CGPoint loc = [t locationInView:tw];
+        if (loc.y < wb.size.height - 24.0f) return NO;
+        if (loc.x < 24.0f || loc.x > wb.size.width - 24.0f) return NO;
+
+        if (self.hasSavedWindowState) {
+            [self restoreWindowAnimated:NO];
+        }
+
+        self.tracking = YES;
+        self.committed = NO;
+        self.holdFired = NO;
+        self.dragMode = S6DragModeUndecided;
+        self.trackedTouch = t;
+        self.startPoint = loc;
+        self.lastPoint = loc;
+        self.lastTimestamp = t.timestamp;
+        self.velX = 0.0f;
+        self.velY = 0.0f;
+        // Let Began reach app so normal taps near bottom still work!
+        return NO;
+    }
+
+    UITouch *t = self.trackedTouch;
+    if (!t || ![touches containsObject:t]) {
+        return self.committed;
+    }
+
+    UIWindow *tw = t.window;
+    CGPoint loc = tw ? [t locationInView:tw] : [t locationInView:nil];
+    CGFloat dx = loc.x - self.startPoint.x;
+    CGFloat dy = self.startPoint.y - loc.y; // positive = dragging UP
+    NSTimeInterval dt = t.timestamp - self.lastTimestamp;
+    if (dt > 0.001) {
+        CGFloat instVx = (CGFloat)((loc.x - self.lastPoint.x) / dt);
+        CGFloat instVy = (CGFloat)((self.lastPoint.y - loc.y) / dt); // positive = UP
+        self.velX = self.velX * 0.35f + instVx * 0.65f;
+        self.velY = self.velY * 0.35f + instVy * 0.65f;
+        self.lastPoint = loc;
+        self.lastTimestamp = t.timestamp;
+    }
+
+    if (t.phase == UITouchPhaseMoved) {
+        if (!self.committed) {
+            CGFloat absX = fabsf((float)dx);
+            if (dy >= 12.0f || (absX >= 18.0f && absX > fabsf((float)dy) * 1.25f)) {
+                self.committed = YES;
+                self.dragMode = (dy >= 12.0f && dy >= absX * 0.85f) ? S6DragModeVertical : S6DragModeHorizontal;
+                // Ask SpringBoard to snapshot full-screen app BEFORE shrinking window & showing Home Bar!
+                S6PostDarwin(kS6NotifyCaptureSnap);
+                S6PostDarwin(kS6NotifyShowBar);
+                [self cancelAppTouch:t event:event];
+                [self beginWindowTransformIfPossible];
+            } else {
+                return NO;
+            }
+        }
+
+        if (self.holdFired) return YES;
+
+        UIWindow *kw = self.transformedWindow;
+        if (self.dragMode == S6DragModeVertical) {
+            CGFloat clampedDy = MAX(0.0f, dy);
+            CGFloat prog = MIN(1.0f, clampedDy / 220.0f);
+            if (kw) {
+                CGFloat sc = 1.0f - prog * 0.42f;
+                CGFloat tx = dx * 0.35f;
+                CGFloat ty = -clampedDy * 0.40f;
+                kw.layer.cornerRadius = MIN(26.0f, prog * 34.0f);
+                kw.transform = CGAffineTransformConcat(
+                    CGAffineTransformMakeScale(sc, sc),
+                    CGAffineTransformMakeTranslation(tx, ty));
+            }
+            // Pause while dragged up -> open App Switcher!
+            if (clampedDy >= 48.0f && fabsf((float)self.velY) < 140.0f) {
+                if (!self.holdTimer) {
+                    self.holdTimer = [NSTimer scheduledTimerWithTimeInterval:0.18
+                                                                      target:self
+                                                                    selector:@selector(onHoldTimerFired)
+                                                                    userInfo:nil
+                                                                     repeats:NO];
+                }
+            } else {
+                [self invalidateHoldTimer];
+            }
+        } else if (self.dragMode == S6DragModeHorizontal) {
+            [self invalidateHoldTimer];
+            if (kw) {
+                CGFloat prog = MIN(1.0f, fabsf((float)dx) / 260.0f);
+                CGFloat sc = 1.0f - prog * 0.08f;
+                kw.layer.cornerRadius = MIN(20.0f, prog * 30.0f);
+                kw.transform = CGAffineTransformConcat(
+                    CGAffineTransformMakeScale(sc, sc),
+                    CGAffineTransformMakeTranslation(dx * 0.55f, 0.0f));
+            }
+        }
+        return YES;
+    }
+
+    if (t.phase == UITouchPhaseEnded || t.phase == UITouchPhaseCancelled) {
+        [self invalidateHoldTimer];
+        BOOL wasCommitted = self.committed;
+        BOOL wasHoldFired = self.holdFired;
+        S6DragMode mode = self.dragMode;
+        CGFloat finalVx = self.velX;
+        CGFloat finalVy = self.velY;
+
+        self.tracking = NO;
+        self.committed = NO;
+        self.holdFired = NO;
+        self.trackedTouch = nil;
+        self.dragMode = S6DragModeUndecided;
+
+        if (!wasCommitted) {
+            return NO; // Normal tap -> let app handle it
+        }
+        S6PostDarwin(kS6NotifyHideBar);
+        if (wasHoldFired) {
+            return YES;
+        }
+        if (t.phase == UITouchPhaseCancelled) {
+            [self restoreWindowAnimated:YES];
+            return YES;
+        }
+
+        if (mode == S6DragModeHorizontal) {
+            if (dx >= 48.0f || finalVx >= 320.0f) {
+                S6PostDarwin(kS6NotifySwitchPrev);
+                [self scheduleSilentRestore];
+            } else if (dx <= -48.0f || finalVx <= -320.0f) {
+                S6PostDarwin(kS6NotifySwitchNext);
+                [self scheduleSilentRestore];
+            } else {
+                [self restoreWindowAnimated:YES];
+            }
+        } else {
+            if ((finalVy > 340.0f && dy > 20.0f) || (dy > 96.0f && finalVy >= -120.0f)) {
+                S6PostDarwin(kS6NotifyGoHome);
+                [self scheduleSilentRestore];
+            } else if (dy >= 46.0f) {
+                S6PostDarwin(kS6NotifyOpenSwitcher);
+                [self scheduleSilentRestore];
+            } else {
+                [self restoreWindowAnimated:YES];
+            }
+        }
+        return YES;
+    }
+
+    return self.committed;
+}
+
+@end
+
+%group AppGestureGroup
+
+%hook UIApplication
+
+- (void)sendEvent:(UIEvent *)event {
+    if ([[S6AppGestureController shared] handleEvent:event]) {
+        return;
+    }
+    %orig;
+}
+
+%end
+
+%end
+
+// ============================================================================
+// Process-Safe Constructor (SpringBoard vs Foreground UIKit Apps)
+// ============================================================================
+%ctor {
+    NSString *bid = [[NSBundle mainBundle] bundleIdentifier];
+    if (!bid || bid.length == 0) return;
+    if ([bid isEqualToString:@"com.apple.springboard"]) {
+        %init(SpringBoardGroup);
+    } else {
+        %init(AppGestureGroup);
+    }
+}
