@@ -6,7 +6,7 @@
 #import <signal.h>
 
 // ============================================================================
-// Switcher6 v1.3.6 — 60 FPS Fluid iPhone X Gestures + Sharp Retina Card Switcher
+// Switcher6 v1.3.7 — 60 FPS Fluid iPhone X Gestures + Sharp Retina Card Switcher
 // Built for iPhone 4S (iOS 6, armv7, 512MB RAM, PowerVR SGX543):
 // - Clean in-app UIWindow snapshots (never captures AssistiveTouch menu/dot!)
 // - GPU-rasterized live in-app drag (1x texture bake -> locked 60 FPS on SGX543!)
@@ -1362,10 +1362,9 @@ static void S6FluidAnimate(NSTimeInterval duration,
         [self updateCardDepthTransforms];
     }, ^(BOOL finished) {
         if (self.cardViews.count == 0 && !self.isClosing) {
-            self.emptyLabel.hidden = NO;
             self.clearAllButton.hidden = YES;
             __weak S6SwitcherView *weakSelf = self;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.30 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 S6SwitcherView *ss = weakSelf;
                 if (ss && !ss.isClosing) {
                     [ss dismissToHome:YES animated:YES completion:nil];
@@ -1470,6 +1469,7 @@ typedef enum {
 @property (nonatomic, assign) NSUInteger pendingOpenToken;
 @property (nonatomic, assign) BOOL waitingForCleanSnap;
 @property (nonatomic, strong) UIImage *cachedHomeBlur;
+@property (nonatomic, weak) UIView *bouncedHomeView;
 + (S6Manager *)sharedManager;
 - (void)installHomeBarIfNeeded;
 - (void)registerDarwinObserversIfNeeded;
@@ -1823,9 +1823,57 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
 
 - (void)cancelDragImmediate {
     [self clearDragViews];
+    [self restoreBouncedHomeViewAnimated:NO];
     [self invalidateBarAutoHideTimer];
     self.homeBarPill.transform = CGAffineTransformIdentity;
     self.homeBarPill.alpha = 0.0f;
+}
+
+- (UIView *)homeContentViewForBounce {
+    Class icCls = NSClassFromString(@"SBIconController");
+    if (icCls && [icCls respondsToSelector:@selector(sharedInstance)]) {
+        SBIconController *ic = [icCls sharedInstance];
+        if (ic && [ic respondsToSelector:@selector(contentView)]) {
+            UIView *cv = [ic contentView];
+            if (cv) return cv;
+        }
+    }
+    return nil;
+}
+
+- (void)restoreBouncedHomeViewAnimated:(BOOL)animated {
+    UIView *hv = self.bouncedHomeView;
+    self.bouncedHomeView = nil;
+    if (!hv) return;
+    if (!animated) {
+        hv.transform = CGAffineTransformIdentity;
+        return;
+    }
+    S6FluidAnimate(0.28, ^{
+        hv.transform = CGAffineTransformIdentity;
+    }, nil);
+}
+
+- (void)playEmptyHomeBounce {
+    UIView *hv = [self homeContentViewForBounce];
+    if (!hv) return;
+    self.bouncedHomeView = hv;
+    __weak S6Manager *weakSelf = self;
+    [UIView animateWithDuration:0.11
+                          delay:0.0
+                        options:(UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState)
+                     animations:^{
+        hv.transform = CGAffineTransformConcat(
+            CGAffineTransformMakeScale(0.965f, 0.965f),
+            CGAffineTransformMakeTranslation(0.0f, -10.0f));
+    } completion:^(BOOL finished) {
+        S6Manager *ss = weakSelf;
+        if (ss) {
+            [ss restoreBouncedHomeViewAnimated:YES];
+        } else {
+            hv.transform = CGAffineTransformIdentity;
+        }
+    }];
 }
 
 - (void)ensureOverlayWindow {
@@ -1917,6 +1965,20 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
 
         // On Home Screen (no foreground app)
         if (self.dragFrontBundleID.length == 0) {
+            // iPhone X empty-switcher rubber-band bounce when NO recent apps are open!
+            if (self.dragRecentIDs.count == 0) {
+                CGFloat dy = MAX(0.0f, -tr.y);
+                UIView *hv = self.bouncedHomeView ? self.bouncedHomeView : [self homeContentViewForBounce];
+                if (hv) {
+                    self.bouncedHomeView = hv;
+                    CGFloat res = (dy > 0.0f) ? (1.0f - 1.0f / (1.0f + dy / 140.0f)) : 0.0f;
+                    CGFloat sc = 1.0f - res * 0.055f;
+                    CGFloat ty = -res * 18.0f;
+                    hv.transform = CGAffineTransformConcat(
+                        CGAffineTransformMakeScale(sc, sc),
+                        CGAffineTransformMakeTranslation(0.0f, ty));
+                }
+            }
             return;
         }
 
@@ -1996,8 +2058,14 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
             self.homeBarPill.alpha = 0.0f;
         }];
 
-        // On Home Screen: deliberate swipe up -> open Switcher, deliberate swipe right -> resume last app
+        // On Home Screen: bounce back if empty; otherwise deliberate swipe up -> Switcher, swipe right -> last app
         if (self.dragFrontBundleID.length == 0) {
+            if (self.dragRecentIDs.count == 0) {
+                [self restoreBouncedHomeViewAnimated:YES];
+                [self clearDragViews];
+                [self refreshHomeBarAppearance];
+                return;
+            }
             if (pan.state == UIGestureRecognizerStateEnded) {
                 if (-tr.y >= 72.0f || (-vel.y >= 460.0f && -tr.y >= 44.0f)) {
                     [self openSwitcherAnimated:YES fromLiveCard:nil liveScreen:nil];
@@ -2265,6 +2333,12 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
     }
 
     NSArray *ids = S6RecentBundleIdentifiers();
+    // iPhone X behavior: if on Home Screen with NO recent apps, play gentle Home bounce instead of empty Switcher!
+    if (ids.count == 0 && frontID.length == 0) {
+        [self playEmptyHomeBounce];
+        return;
+    }
+
     CGRect sb = [UIScreen mainScreen].bounds;
     BOOL isLand = UIInterfaceOrientationIsLandscape(orient);
     CGSize svSize = isLand ? CGSizeMake(sb.size.height, sb.size.width) : sb.size;
