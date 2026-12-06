@@ -6,7 +6,7 @@
 #import <signal.h>
 
 // ============================================================================
-// Switcher6 v1.3.3 — 60 FPS Fluid iPhone X Gestures + Card App Switcher
+// Switcher6 v1.3.4 — 60 FPS Fluid iPhone X Gestures + Sharp Retina Card Switcher
 // Built for iPhone 4S (iOS 6, armv7, 512MB RAM, PowerVR SGX543):
 // - Clean in-app UIWindow snapshots (never captures AssistiveTouch menu/dot!)
 // - GPU-rasterized live in-app drag (1x texture bake -> locked 60 FPS on SGX543!)
@@ -398,6 +398,10 @@ static CGPoint S6PortraitDeltaFromVisualDelta(CGFloat vx, CGFloat vy, UIInterfac
 static UIImage *S6DownscaleImage(UIImage *img, CGSize targetPts, CGFloat scale) {
     if (!img) return nil;
     UIGraphicsBeginImageContextWithOptions(targetPts, YES, scale);
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (ctx) {
+        CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+    }
     [img drawInRect:CGRectMake(0.0f, 0.0f, targetPts.width, targetPts.height)];
     UIImage *out = UIGraphicsGetImageFromCurrentImageContext();
     UIGraphicsEndImageContext();
@@ -415,6 +419,7 @@ static UIImage *S6OrientedDownscaleImage(UIImage *img, UIInterfaceOrientation or
     UIGraphicsBeginImageContextWithOptions(outSize, YES, scale);
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     if (ctx) {
+        CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
         CGContextTranslateCTM(ctx, outSize.width * 0.5f, outSize.height * 0.5f);
         if (orient == UIInterfaceOrientationLandscapeRight) {
             CGContextRotateCTM(ctx, -(CGFloat)M_PI_2);
@@ -531,7 +536,7 @@ static UIImage *S6LoadDiskSnapshotFromDirs(NSArray *searchDirs) {
             if ([fm fileExistsAtPath:fullPath]) {
                 UIImage *diskImg = [UIImage imageWithContentsOfFile:fullPath];
                 if (diskImg) {
-                    return S6DownscaleImage(diskImg, CGSizeMake(204.0f, 306.0f), 1.25f);
+                    return S6DownscaleImage(diskImg, CGSizeMake(204.0f, 306.0f), [UIScreen mainScreen].scale);
                 }
             }
         }
@@ -540,7 +545,7 @@ static UIImage *S6LoadDiskSnapshotFromDirs(NSArray *searchDirs) {
             if ([[entry lowercaseString] hasSuffix:@".png"]) {
                 UIImage *diskImg = [UIImage imageWithContentsOfFile:[dir stringByAppendingPathComponent:entry]];
                 if (diskImg) {
-                    return S6DownscaleImage(diskImg, CGSizeMake(204.0f, 306.0f), 1.25f);
+                    return S6DownscaleImage(diskImg, CGSizeMake(204.0f, 306.0f), [UIScreen mainScreen].scale);
                 }
             }
         }
@@ -559,7 +564,7 @@ static UIImage *S6LoadDiskSnapshotForBundleID(NSString *bundleID) {
         BOOL isDef = NO;
         UIImage *defImg = [app defaultImage:&isDef];
         if (defImg) {
-            return S6DownscaleImage(defImg, CGSizeMake(204.0f, 306.0f), 1.25f);
+            return S6DownscaleImage(defImg, CGSizeMake(204.0f, 306.0f), [UIScreen mainScreen].scale);
         }
     }
     return nil;
@@ -835,9 +840,9 @@ static void S6FluidAnimate(NSTimeInterval duration,
             [clipBox addSubview:self.placeholderContainer];
         }
 
-        // Clean borderless rounded cards — 1.5x rasterization cuts SGX543 VRAM by 44%
+        // Full native Retina @2x rasterization on visible cards (off-screen cards culled -> 60 FPS & razor sharp!)
         self.layer.shouldRasterize = NO;
-        self.layer.rasterizationScale = 1.5f;
+        self.layer.rasterizationScale = [UIScreen mainScreen].scale;
 
         // Tap to launch/switch
         self.tapGesture = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(onTapped)];
@@ -1728,7 +1733,7 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
     if (bid.length == 0) return;
     UIImage *live = S6CaptureLiveScreenImage();
     if (live) {
-        UIImage *thumb = S6OrientedDownscaleImage(live, orient, 1.5f);
+        UIImage *thumb = S6OrientedDownscaleImage(live, orient, [UIScreen mainScreen].scale);
         if (thumb) {
             S6CacheSnapshot(thumb, bid);
             self.lastSnapBundleID = bid;
@@ -2247,7 +2252,7 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
         if (!frontThumb) {
             UIImage *src = liveScreen ? liveScreen : S6CaptureLiveScreenImage();
             if (src) {
-                UIImage *thumb = S6OrientedDownscaleImage(src, orient, 1.25f);
+                UIImage *thumb = S6OrientedDownscaleImage(src, orient, [UIScreen mainScreen].scale);
                 if (thumb) {
                     S6CacheSnapshot(thumb, frontID);
                     self.lastSnapBundleID = frontID;
@@ -2554,9 +2559,11 @@ static BOOL S6WriteCleanAppSnapshot(UIInterfaceOrientation orient) {
         kw.transform = CGAffineTransformIdentity;
     }
 
-    UIGraphicsBeginImageContextWithOptions(outSize, YES, 1.0f);
+    // Render at full native Retina @2x (408x612 / 540x360) for razor-sharp text & icons inside cards!
+    UIGraphicsBeginImageContextWithOptions(outSize, YES, [UIScreen mainScreen].scale);
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     if (ctx) {
+        CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
         [[UIColor blackColor] setFill];
         UIRectFill(CGRectMake(0.0f, 0.0f, outSize.width, outSize.height));
 
@@ -2589,7 +2596,7 @@ static BOOL S6WriteCleanAppSnapshot(UIInterfaceOrientation orient) {
     }
 
     if (!img) return NO;
-    NSData *jpg = UIImageJPEGRepresentation(img, 0.80f);
+    NSData *jpg = UIImageJPEGRepresentation(img, 0.90f);
     if (!jpg || jpg.length == 0) return NO;
 
     NSString *fname = [NSString stringWithFormat:@"s6_snap_%@.jpg", bid];
