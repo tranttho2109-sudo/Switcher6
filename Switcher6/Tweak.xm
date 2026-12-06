@@ -6,7 +6,7 @@
 #import <signal.h>
 
 // ============================================================================
-// Switcher6 v1.3.5 — 60 FPS Fluid iPhone X Gestures + Sharp Retina Card Switcher
+// Switcher6 v1.3.6 — 60 FPS Fluid iPhone X Gestures + Sharp Retina Card Switcher
 // Built for iPhone 4S (iOS 6, armv7, 512MB RAM, PowerVR SGX543):
 // - Clean in-app UIWindow snapshots (never captures AssistiveTouch menu/dot!)
 // - GPU-rasterized live in-app drag (1x texture bake -> locked 60 FPS on SGX543!)
@@ -2510,6 +2510,7 @@ static void S6PostOpenSwitcherForOrientation(UIInterfaceOrientation orient) {
 @property (nonatomic, assign) CGFloat velX;
 @property (nonatomic, assign) CGFloat velY;
 @property (nonatomic, assign) CGFloat peakVelY;
+@property (nonatomic, assign) CGFloat shrinkStartDy;
 @property (nonatomic, strong) UITouch *trackedTouch;
 @property (nonatomic, strong) NSTimer *holdTimer;
 @property (nonatomic, weak) UIWindow *transformedWindow;
@@ -2850,6 +2851,7 @@ static CGPoint S6PhysicalScreenPointForTouch(UITouch *t) {
         self.velX = 0.0f;
         self.velY = 0.0f;
         self.peakVelY = 0.0f;
+        self.shrinkStartDy = 0.0f;
         // Let Began reach app so normal taps near bottom still work with 0ms overhead!
         return NO;
     }
@@ -2888,13 +2890,15 @@ static CGPoint S6PhysicalScreenPointForTouch(UITouch *t) {
             if (dy >= 14.0f || (absX >= 20.0f && absX > fabsf((float)dy) * 1.25f)) {
                 self.committed = YES;
                 self.dragMode = (dy >= 14.0f && dy >= absX * 0.85f) ? S6DragModeVertical : S6DragModeHorizontal;
-                // Capture clean UIWindow snapshot synchronously BEFORE shrinking (offload JPEG encoding to bg!)
+                // Capture clean UIWindow snapshot synchronously BEFORE any transform (offload JPEG encoding to bg!)
                 if (!S6WriteCleanAppSnapshot(self.dragOrientation, YES)) {
                     S6PostCaptureForOrientation(self.dragOrientation);
                 }
                 S6PostShowBarForOrientation(self.dragOrientation);
                 [self cancelAppTouch:t event:event];
-                [self beginWindowTransformIfPossible];
+                if (self.dragMode == S6DragModeHorizontal) {
+                    [self beginWindowTransformIfPossible];
+                }
             } else {
                 return NO;
             }
@@ -2902,15 +2906,27 @@ static CGPoint S6PhysicalScreenPointForTouch(UITouch *t) {
 
         if (self.holdFired) return YES;
 
-        UIWindow *kw = self.transformedWindow;
         BOOL isLand = UIInterfaceOrientationIsLandscape(self.dragOrientation);
         if (self.dragMode == S6DragModeVertical) {
-            CGFloat clampedDy = MAX(0.0f, dy);
-            CGFloat maxSpan = isLand ? 160.0f : 230.0f;
-            CGFloat prog = MIN(1.0f, clampedDy / maxSpan);
+            // Fast flick-up to Go Home skips window shrinking completely (goes straight to native Home exit!).
+            // Deliberate drag toward App Switcher smoothly activates window shrinking seamlessly from scale 1.0.
+            if (!self.hasSavedWindowState) {
+                CGFloat slowShrinkDy = isLand ? 30.0f : 38.0f;
+                CGFloat highShrinkDy = isLand ? 72.0f : 105.0f;
+                CGFloat slowVelLimit = isLand ? 240.0f : 260.0f;
+                if ((dy >= slowShrinkDy && fabsf((float)self.velY) < slowVelLimit) || dy >= highShrinkDy) {
+                    self.shrinkStartDy = dy;
+                    [self beginWindowTransformIfPossible];
+                }
+            }
+
+            UIWindow *kw = self.transformedWindow;
             if (kw) {
-                CGFloat sc = 1.0f - prog * 0.40f;
-                CGPoint pDelta = S6PortraitDeltaFromVisualDelta(dx * 0.35f, -clampedDy * 0.40f, self.dragOrientation);
+                CGFloat relDy = MAX(0.0f, dy - self.shrinkStartDy);
+                CGFloat maxSpan = isLand ? 120.0f : 180.0f;
+                CGFloat prog = MIN(1.0f, relDy / maxSpan);
+                CGFloat sc = 1.0f - prog * 0.38f;
+                CGPoint pDelta = S6PortraitDeltaFromVisualDelta(dx * 0.35f, -relDy * 0.42f, self.dragOrientation);
                 // Pure GPU transform on rasterized texture using immutable screen deltas -> silky 60 FPS!
                 kw.transform = CGAffineTransformConcat(
                     CGAffineTransformMakeScale(sc, sc),
@@ -2926,6 +2942,7 @@ static CGPoint S6PhysicalScreenPointForTouch(UITouch *t) {
             }
         } else if (self.dragMode == S6DragModeHorizontal) {
             [self invalidateHoldTimer];
+            UIWindow *kw = self.transformedWindow;
             if (kw) {
                 CGFloat prog = MIN(1.0f, fabsf((float)dx) / 260.0f);
                 CGFloat sc = 1.0f - prog * 0.08f;
