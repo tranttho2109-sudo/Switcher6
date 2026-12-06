@@ -6,7 +6,7 @@
 #import <signal.h>
 
 // ============================================================================
-// Switcher6 v1.3.1 — 60 FPS Fluid iPhone X Gestures + Card App Switcher
+// Switcher6 v1.3.3 — 60 FPS Fluid iPhone X Gestures + Card App Switcher
 // Built for iPhone 4S (iOS 6, armv7, 512MB RAM, PowerVR SGX543):
 // - Clean in-app UIWindow snapshots (never captures AssistiveTouch menu/dot!)
 // - GPU-rasterized live in-app drag (1x texture bake -> locked 60 FPS on SGX543!)
@@ -2554,7 +2554,7 @@ static BOOL S6WriteCleanAppSnapshot(UIInterfaceOrientation orient) {
         kw.transform = CGAffineTransformIdentity;
     }
 
-    UIGraphicsBeginImageContextWithOptions(outSize, YES, 1.25f);
+    UIGraphicsBeginImageContextWithOptions(outSize, YES, 1.0f);
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     if (ctx) {
         [[UIColor blackColor] setFill];
@@ -2769,6 +2769,24 @@ static void S6AppRestoreDarwinCallback(CFNotificationCenterRef center,
     [self scheduleSilentRestore];
 }
 
+// Converts a UITouch back to IMMUTABLE physical screen coordinates even while
+// touch.window.transform is actively scaled & translated (eliminates jitter loop!)
+static CGPoint S6PhysicalScreenPointForTouch(UITouch *t) {
+    if (!t) return CGPointZero;
+    UIWindow *tw = t.window;
+    if (!tw) return [t locationInView:nil];
+    CGPoint rawLocal = [t locationInView:tw];
+    if (CGAffineTransformIsIdentity(tw.transform)) {
+        return rawLocal;
+    }
+    CGPoint c = tw.center;
+    CGPoint ap = tw.layer.anchorPoint;
+    CGPoint anchor = CGPointMake(tw.bounds.size.width * ap.x, tw.bounds.size.height * ap.y);
+    CGPoint rel = CGPointMake(rawLocal.x - anchor.x, rawLocal.y - anchor.y);
+    CGPoint screenRel = CGPointApplyAffineTransform(rel, tw.transform);
+    return CGPointMake(c.x + screenRel.x, c.y + screenRel.y);
+}
+
 // Returns YES if event should be swallowed (NOT forwarded to app)
 - (BOOL)handleEvent:(UIEvent *)event {
     if (!event || event.type != UIEventTypeTouches) return NO;
@@ -2788,8 +2806,7 @@ static void S6AppRestoreDarwinCallback(CFNotificationCenterRef center,
         if (screenSize.height < 200.0f || screenSize.width < 200.0f) return NO;
 
         UIInterfaceOrientation orient = [UIApplication sharedApplication].statusBarOrientation;
-        // Always use fixed screen coordinates (locationInView:nil) so transforming keyWindow never distorts dy/velY!
-        CGPoint rawLoc = [t locationInView:nil];
+        CGPoint rawLoc = S6PhysicalScreenPointForTouch(t);
         CGSize visSize = CGSizeZero;
         CGPoint visLoc = S6VisualPointFromPortraitPoint(rawLoc, screenSize, orient, &visSize);
 
@@ -2826,16 +2843,17 @@ static void S6AppRestoreDarwinCallback(CFNotificationCenterRef center,
     }
 
     CGSize screenSize = [UIScreen mainScreen].bounds.size;
-    CGPoint rawLoc = [t locationInView:nil];
-    CGPoint visLoc = S6VisualPointFromPortraitPoint(rawLoc, screenSize, self.dragOrientation, NULL);
+    CGPoint rawLoc = S6PhysicalScreenPointForTouch(t);
+    CGSize visSize = CGSizeZero;
+    CGPoint visLoc = S6VisualPointFromPortraitPoint(rawLoc, screenSize, self.dragOrientation, &visSize);
 
     CGFloat dx = visLoc.x - self.startPoint.x;
     CGFloat dy = self.startPoint.y - visLoc.y; // positive = dragging visual UP
+    CGFloat stepDx = visLoc.x - self.lastPoint.x;
+    CGFloat stepDy = self.lastPoint.y - visLoc.y;
     NSTimeInterval dt = t.timestamp - self.lastTimestamp;
     // Only update instantaneous velocity on actual finger movement (never let stationary Ended zero out velY!)
     if (t.phase == UITouchPhaseMoved && dt > 0.001) {
-        CGFloat stepDx = visLoc.x - self.lastPoint.x;
-        CGFloat stepDy = self.lastPoint.y - visLoc.y;
         if (fabsf((float)stepDx) > 0.25f || fabsf((float)stepDy) > 0.25f) {
             CGFloat instVx = (CGFloat)(stepDx / dt);
             CGFloat instVy = (CGFloat)(stepDy / dt); // positive = visual UP
@@ -2871,28 +2889,23 @@ static void S6AppRestoreDarwinCallback(CFNotificationCenterRef center,
         BOOL isLand = UIInterfaceOrientationIsLandscape(self.dragOrientation);
         if (self.dragMode == S6DragModeVertical) {
             CGFloat clampedDy = MAX(0.0f, dy);
-            CGFloat maxSpan = isLand ? 160.0f : 220.0f;
+            CGFloat maxSpan = isLand ? 160.0f : 230.0f;
             CGFloat prog = MIN(1.0f, clampedDy / maxSpan);
             if (kw) {
                 CGFloat sc = 1.0f - prog * 0.40f;
                 CGPoint pDelta = S6PortraitDeltaFromVisualDelta(dx * 0.35f, -clampedDy * 0.40f, self.dragOrientation);
-                // Pure GPU transform on rasterized texture (never mutates cornerRadius per frame!)
+                // Pure GPU transform on rasterized texture using immutable screen deltas -> silky 60 FPS!
                 kw.transform = CGAffineTransformConcat(
                     CGAffineTransformMakeScale(sc, sc),
                     CGAffineTransformMakeTranslation(pDelta.x, pDelta.y));
             }
-            // Deliberate pause while dragged up (~0.30s stillness) -> open App Switcher!
-            CGFloat holdDist = isLand ? 56.0f : 76.0f;
-            if (clampedDy >= holdDist && fabsf((float)self.velY) < 65.0f) {
-                if (!self.holdTimer) {
-                    self.holdTimer = [NSTimer scheduledTimerWithTimeInterval:0.30
-                                                                      target:self
-                                                                    selector:@selector(onHoldTimerFired)
-                                                                    userInfo:nil
-                                                                     repeats:NO];
-                }
-            } else {
-                [self invalidateHoldTimer];
+            // Dragged past half the screen -> immediately open App Switcher (no pause/hold needed!)
+            [self invalidateHoldTimer];
+            if (visLoc.y <= visSize.height * 0.50f) {
+                self.holdFired = YES;
+                S6PostDarwin(kS6NotifyHideBar);
+                S6PostOpenSwitcherForOrientation(self.dragOrientation);
+                [self scheduleSilentRestore];
             }
         } else if (self.dragMode == S6DragModeHorizontal) {
             [self invalidateHoldTimer];
@@ -2960,16 +2973,20 @@ static void S6AppRestoreDarwinCallback(CFNotificationCenterRef center,
                 [self restoreWindowAnimated:YES];
             }
         } else {
-            // Snappy effortless flick-up to Go Home (never distorted by shrinking window coordinates!)
-            // Switcher only opens when you intentionally drag up & pause still (~0.30s) or double-tap Home.
-            CGFloat homeDist = isLand ? 42.0f : 50.0f;
-            BOOL fastFlickUp = (dy >= 24.0f) && (finalVy > 180.0f || peakVy > 260.0f || avgVy > 220.0f);
-            BOOL pulledHigh = (dy >= homeDist && finalVy >= -120.0f);
-            if (fastFlickUp || pulledHigh) {
-                S6PostDarwin(kS6NotifyGoHome);
+            // Past half screen -> open App Switcher; below half screen -> Go Home (or bounce back if tiny nudge)
+            if (visLoc.y <= visSize.height * 0.50f) {
+                S6PostOpenSwitcherForOrientation(orient);
                 [self scheduleSilentRestore];
             } else {
-                [self restoreWindowAnimated:YES];
+                CGFloat homeDist = isLand ? 38.0f : 46.0f;
+                BOOL fastFlickUp = (dy >= 24.0f) && (finalVy > 180.0f || peakVy > 260.0f || avgVy > 220.0f);
+                BOOL pulledHigh = (dy >= homeDist && finalVy >= -120.0f);
+                if (fastFlickUp || pulledHigh) {
+                    S6PostDarwin(kS6NotifyGoHome);
+                    [self scheduleSilentRestore];
+                } else {
+                    [self restoreWindowAnimated:YES];
+                }
             }
         }
         return YES;
