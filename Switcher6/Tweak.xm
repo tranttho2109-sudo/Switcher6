@@ -727,6 +727,35 @@ static void S6FluidAnimate(NSTimeInterval duration,
     [CATransaction commit];
 }
 
+static UIView *S6HomeContentView(void) {
+    Class icCls = NSClassFromString(@"SBIconController");
+    if (icCls && [icCls respondsToSelector:@selector(sharedInstance)]) {
+        SBIconController *ic = [icCls sharedInstance];
+        if (ic && [ic respondsToSelector:@selector(contentView)]) {
+            UIView *cv = [ic contentView];
+            if (cv) return cv;
+        }
+    }
+    return nil;
+}
+
+static void S6PlayHomeReturnZoomAnimation(void) {
+    UIView *hv = S6HomeContentView();
+    if (!hv) return;
+    [hv.layer removeAllAnimations];
+    hv.transform = CGAffineTransformMakeScale(1.12f, 1.12f);
+    hv.alpha = 0.30f;
+    S6FluidAnimate(0.38, ^{
+        hv.transform = CGAffineTransformIdentity;
+        hv.alpha = 1.0f;
+    }, ^(BOOL finished) {
+        if (finished) {
+            hv.transform = CGAffineTransformIdentity;
+        }
+        hv.alpha = 1.0f;
+    });
+}
+
 // ============================================================================
 // Liquid Glass App Switcher Card View (Swipe Up to Kill, Tap to Switch)
 // ============================================================================
@@ -1228,7 +1257,11 @@ static void S6FluidAnimate(NSTimeInterval duration,
         return;
     }
 
-    S6FluidAnimate(0.22, ^{
+    if (self.frontAppWasKilled || self.initialFrontBundleID.length == 0) {
+        S6PlayHomeReturnZoomAnimation();
+    }
+
+    S6FluidAnimate(0.24, ^{
         self.backdropImageView.alpha = 0.0f;
         self.backdropVeilView.alpha = 0.0f;
         self.clearAllButton.alpha = 0.0f;
@@ -1410,26 +1443,30 @@ static void S6FluidAnimate(NSTimeInterval duration,
         S6GoToHomeScreen();
     }
 
+    BOOL shouldZoomHome = (self.frontAppWasKilled || self.initialFrontBundleID.length == 0);
     __weak S6SwitcherView *weakSelf = self;
-    [UIView animateWithDuration:0.22
-                          delay:0.14
-                        options:UIViewAnimationOptionCurveEaseInOut
-                     animations:^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.14 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         S6SwitcherView *ss = weakSelf;
         if (!ss) return;
-        ss.backdropImageView.alpha = 0.0f;
-        ss.backdropVeilView.alpha = 0.0f;
-        ss.clearAllButton.alpha = 0.0f;
-    } completion:^(BOOL finished) {
-        S6SwitcherView *ss = weakSelf;
-        if (!ss) return;
-        ss.backdropImageView.image = nil;
-        if (ss.onDidDismiss) {
-            void (^cb)(void) = ss.onDidDismiss;
-            ss.onDidDismiss = nil;
-            cb();
+        if (shouldZoomHome) {
+            S6PlayHomeReturnZoomAnimation();
         }
-    }];
+        [UIView animateWithDuration:0.24
+                              delay:0.0
+                            options:UIViewAnimationOptionCurveEaseInOut
+                         animations:^{
+            ss.backdropImageView.alpha = 0.0f;
+            ss.backdropVeilView.alpha = 0.0f;
+            ss.clearAllButton.alpha = 0.0f;
+        } completion:^(BOOL finished) {
+            ss.backdropImageView.image = nil;
+            if (ss.onDidDismiss) {
+                void (^cb)(void) = ss.onDidDismiss;
+                ss.onDidDismiss = nil;
+                cb();
+            }
+        }];
+    });
 }
 
 @end
@@ -1830,15 +1867,7 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
 }
 
 - (UIView *)homeContentViewForBounce {
-    Class icCls = NSClassFromString(@"SBIconController");
-    if (icCls && [icCls respondsToSelector:@selector(sharedInstance)]) {
-        SBIconController *ic = [icCls sharedInstance];
-        if (ic && [ic respondsToSelector:@selector(contentView)]) {
-            UIView *cv = [ic contentView];
-            if (cv) return cv;
-        }
-    }
-    return nil;
+    return S6HomeContentView();
 }
 
 - (void)restoreBouncedHomeViewAnimated:(BOOL)animated {
@@ -1847,10 +1876,12 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
     if (!hv) return;
     if (!animated) {
         hv.transform = CGAffineTransformIdentity;
+        hv.alpha = 1.0f;
         return;
     }
     S6FluidAnimate(0.28, ^{
         hv.transform = CGAffineTransformIdentity;
+        hv.alpha = 1.0f;
     }, nil);
 }
 
@@ -1880,10 +1911,11 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
     if (!self.overlayWindow) {
         CGRect sb = [UIScreen mainScreen].bounds;
         self.overlayWindow = [[UIWindow alloc] initWithFrame:sb];
-        self.overlayWindow.windowLevel = 1060.0f;
         self.overlayWindow.backgroundColor = [UIColor clearColor];
         self.overlayWindow.hidden = NO;
     }
+    self.overlayWindow.windowLevel = 1060.0f;
+    self.overlayWindow.userInteractionEnabled = YES;
 }
 
 #pragma mark - Home Bar Pan Gesture (Swipe Up Home / Hold Switcher / Swipe Side App Switch)
@@ -1947,6 +1979,29 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
             self.dragCardView.clipsToBounds = YES;
             self.dragCardView.layer.cornerRadius = 0.0f;
             [self.overlayWindow addSubview:self.dragCardView];
+        } else if (self.dragRecentIDs.count == 0) {
+            UIImage *blurredBg = S6BlurredSpringBoardBackdrop();
+            if (blurredBg) {
+                self.cachedHomeBlur = blurredBg;
+            } else {
+                blurredBg = self.cachedHomeBlur;
+            }
+            if (blurredBg) {
+                [self ensureOverlayWindow];
+                self.overlayWindow.windowLevel = 1040.0f;
+                self.overlayWindow.userInteractionEnabled = NO;
+
+                self.dragBackdropView = [[UIImageView alloc] initWithFrame:screenBounds];
+                self.dragBackdropView.contentMode = UIViewContentModeScaleAspectFill;
+                self.dragBackdropView.image = blurredBg;
+                self.dragBackdropView.alpha = 0.0f;
+                [self.overlayWindow addSubview:self.dragBackdropView];
+
+                self.dragDimView = [[UIView alloc] initWithFrame:screenBounds];
+                self.dragDimView.backgroundColor = [UIColor colorWithWhite:0.0f alpha:0.34f];
+                self.dragDimView.alpha = 0.0f;
+                [self.overlayWindow addSubview:self.dragDimView];
+            }
         }
         return;
     }
@@ -1977,6 +2032,12 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
                     hv.transform = CGAffineTransformConcat(
                         CGAffineTransformMakeScale(sc, sc),
                         CGAffineTransformMakeTranslation(0.0f, ty));
+                }
+                if (self.dragBackdropView) {
+                    CGFloat blurProg = (dy > 38.0f) ? MIN(1.0f, (dy - 38.0f) / 180.0f) : 0.0f;
+                    CGFloat eased = blurProg * (2.0f - blurProg);
+                    self.dragBackdropView.alpha = eased * 0.52f;
+                    self.dragDimView.alpha = eased * 0.30f;
                 }
             }
             return;
@@ -2062,7 +2123,25 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
         if (self.dragFrontBundleID.length == 0) {
             if (self.dragRecentIDs.count == 0) {
                 [self restoreBouncedHomeViewAnimated:YES];
-                [self clearDragViews];
+                UIImageView *bg = self.dragBackdropView;
+                UIView *dim = self.dragDimView;
+                if (bg && bg.alpha > 0.001f) {
+                    __weak S6Manager *weakSelf = self;
+                    S6FluidAnimate(0.28, ^{
+                        bg.alpha = 0.0f;
+                        dim.alpha = 0.0f;
+                    }, ^(BOOL finished) {
+                        S6Manager *ss = weakSelf;
+                        if (ss && ss.dragBackdropView == bg) {
+                            [ss clearDragViews];
+                        } else {
+                            [bg removeFromSuperview];
+                            [dim removeFromSuperview];
+                        }
+                    });
+                } else {
+                    [self clearDragViews];
+                }
                 [self refreshHomeBarAppearance];
                 return;
             }
