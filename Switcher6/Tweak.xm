@@ -742,18 +742,30 @@ static UIView *S6HomeContentView(void) {
 static void S6PlayHomeReturnZoomAnimation(void) {
     UIView *hv = S6HomeContentView();
     if (!hv) return;
-    [hv.layer removeAllAnimations];
-    hv.transform = CGAffineTransformMakeScale(1.12f, 1.12f);
-    hv.alpha = 0.30f;
-    S6FluidAnimate(0.38, ^{
-        hv.transform = CGAffineTransformIdentity;
-        hv.alpha = 1.0f;
-    }, ^(BOOL finished) {
-        if (finished) {
-            hv.transform = CGAffineTransformIdentity;
-        }
-        hv.alpha = 1.0f;
-    });
+    CALayer *layer = hv.layer;
+    [layer removeAnimationForKey:@"s6HomeReturnZoom"];
+    [layer removeAnimationForKey:@"s6HomeReturnFade"];
+    hv.transform = CGAffineTransformIdentity;
+    hv.alpha = 1.0f;
+
+    CAMediaTimingFunction *timing = [CAMediaTimingFunction functionWithControlPoints:0.22f :1.0f :0.36f :1.0f];
+
+    CABasicAnimation *zoomAnim = [CABasicAnimation animationWithKeyPath:@"transform"];
+    zoomAnim.fromValue = [NSValue valueWithCATransform3D:CATransform3DMakeScale(1.20f, 1.20f, 1.0f)];
+    zoomAnim.toValue = [NSValue valueWithCATransform3D:CATransform3DIdentity];
+    zoomAnim.duration = 0.46;
+    zoomAnim.timingFunction = timing;
+    zoomAnim.fillMode = kCAFillModeBackwards;
+
+    CABasicAnimation *fadeAnim = [CABasicAnimation animationWithKeyPath:@"opacity"];
+    fadeAnim.fromValue = [NSNumber numberWithFloat:0.15f];
+    fadeAnim.toValue = [NSNumber numberWithFloat:1.0f];
+    fadeAnim.duration = 0.32;
+    fadeAnim.timingFunction = timing;
+    fadeAnim.fillMode = kCAFillModeBackwards;
+
+    [layer addAnimation:zoomAnim forKey:@"s6HomeReturnZoom"];
+    [layer addAnimation:fadeAnim forKey:@"s6HomeReturnFade"];
 }
 
 // ============================================================================
@@ -1443,14 +1455,11 @@ static void S6PlayHomeReturnZoomAnimation(void) {
         S6GoToHomeScreen();
     }
 
-    BOOL shouldZoomHome = (self.frontAppWasKilled || self.initialFrontBundleID.length == 0);
     __weak S6SwitcherView *weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.14 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.16 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         S6SwitcherView *ss = weakSelf;
         if (!ss) return;
-        if (shouldZoomHome) {
-            S6PlayHomeReturnZoomAnimation();
-        }
+        S6PlayHomeReturnZoomAnimation();
         [UIView animateWithDuration:0.24
                               delay:0.0
                             options:UIViewAnimationOptionCurveEaseInOut
@@ -1888,21 +1897,68 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
 - (void)playEmptyHomeBounce {
     UIView *hv = [self homeContentViewForBounce];
     if (!hv) return;
+    [self clearDragViews];
     self.bouncedHomeView = hv;
+
+    CGRect screenBounds = [UIScreen mainScreen].bounds;
+    UIImage *blurredBg = S6BlurredSpringBoardBackdrop();
+    if (blurredBg) {
+        self.cachedHomeBlur = blurredBg;
+    } else {
+        blurredBg = self.cachedHomeBlur;
+    }
+
+    UIImageView *bg = nil;
+    UIView *dim = nil;
+    if (blurredBg) {
+        [self ensureOverlayWindow];
+        self.overlayWindow.windowLevel = 1040.0f;
+        self.overlayWindow.userInteractionEnabled = NO;
+
+        bg = [[UIImageView alloc] initWithFrame:screenBounds];
+        bg.contentMode = UIViewContentModeScaleAspectFill;
+        bg.image = blurredBg;
+        bg.alpha = 0.0f;
+        [self.overlayWindow addSubview:bg];
+        self.dragBackdropView = bg;
+
+        dim = [[UIView alloc] initWithFrame:screenBounds];
+        dim.backgroundColor = [UIColor colorWithWhite:0.0f alpha:0.34f];
+        dim.alpha = 0.0f;
+        [self.overlayWindow addSubview:dim];
+        self.dragDimView = dim;
+    }
+
     __weak S6Manager *weakSelf = self;
-    [UIView animateWithDuration:0.11
+    [UIView animateWithDuration:0.15
                           delay:0.0
                         options:(UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState)
                      animations:^{
         hv.transform = CGAffineTransformConcat(
-            CGAffineTransformMakeScale(0.965f, 0.965f),
-            CGAffineTransformMakeTranslation(0.0f, -10.0f));
+            CGAffineTransformMakeScale(0.955f, 0.955f),
+            CGAffineTransformMakeTranslation(0.0f, -12.0f));
+        if (bg) bg.alpha = 1.0f;
+        if (dim) dim.alpha = 0.65f;
     } completion:^(BOOL finished) {
         S6Manager *ss = weakSelf;
         if (ss) {
             [ss restoreBouncedHomeViewAnimated:YES];
         } else {
             hv.transform = CGAffineTransformIdentity;
+        }
+        if (bg) {
+            S6FluidAnimate(0.32, ^{
+                bg.alpha = 0.0f;
+                if (dim) dim.alpha = 0.0f;
+            }, ^(BOOL done) {
+                S6Manager *ss2 = weakSelf;
+                if (ss2 && ss2.dragBackdropView == bg) {
+                    [ss2 clearDragViews];
+                } else {
+                    [bg removeFromSuperview];
+                    [dim removeFromSuperview];
+                }
+            });
         }
     }];
 }
@@ -2034,10 +2090,10 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
                         CGAffineTransformMakeTranslation(0.0f, ty));
                 }
                 if (self.dragBackdropView) {
-                    CGFloat blurProg = (dy > 38.0f) ? MIN(1.0f, (dy - 38.0f) / 180.0f) : 0.0f;
+                    CGFloat blurProg = (dy > 24.0f) ? MIN(1.0f, (dy - 24.0f) / 150.0f) : 0.0f;
                     CGFloat eased = blurProg * (2.0f - blurProg);
-                    self.dragBackdropView.alpha = eased * 0.52f;
-                    self.dragDimView.alpha = eased * 0.30f;
+                    self.dragBackdropView.alpha = eased * 1.0f;
+                    self.dragDimView.alpha = eased * 0.65f;
                 }
             }
             return;
