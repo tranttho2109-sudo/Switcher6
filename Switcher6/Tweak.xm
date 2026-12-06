@@ -6,7 +6,7 @@
 #import <signal.h>
 
 // ============================================================================
-// Switcher6 v1.3.4 — 60 FPS Fluid iPhone X Gestures + Sharp Retina Card Switcher
+// Switcher6 v1.3.5 — 60 FPS Fluid iPhone X Gestures + Sharp Retina Card Switcher
 // Built for iPhone 4S (iOS 6, armv7, 512MB RAM, PowerVR SGX543):
 // - Clean in-app UIWindow snapshots (never captures AssistiveTouch menu/dot!)
 // - GPU-rasterized live in-app drag (1x texture bake -> locked 60 FPS on SGX543!)
@@ -1746,14 +1746,14 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
 - (void)handleRemoteGoHome {
     if (S6IsDeviceLocked()) return;
     [self hideHomeBarAnimated:NO];
-    S6PostDarwin(kS6NotifyRestoreApp);
     if (self.switcherView) {
         [self dismissSwitcherToHome:YES animated:YES];
         return;
     }
     if (S6FrontMostApplication() != nil) {
         S6GoToHomeScreen();
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            S6PostDarwin(kS6NotifyRestoreApp);
             [self refreshHomeBarAppearance];
         });
     }
@@ -1769,7 +1769,6 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
 
 - (void)handleRemoteSwitchRelative:(NSInteger)delta {
     if (S6IsDeviceLocked() || self.switcherView != nil) return;
-    S6PostDarwin(kS6NotifyRestoreApp);
     NSArray *ids = S6RecentBundleIdentifiers();
     if (ids.count < 2) return;
 
@@ -1785,7 +1784,8 @@ static void S6DarwinNotificationCallback(CFNotificationCenterRef center,
     SBApplication *targetApp = S6ApplicationForBundleID(targetID);
     if (targetApp) {
         S6ActivateApplication(targetApp);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.30 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            S6PostDarwin(kS6NotifyRestoreApp);
             [self refreshHomeBarAppearance];
         });
     }
@@ -2538,7 +2538,7 @@ static BOOL S6LayerContainsOpenGL(CALayer *layer, int depth) {
     return NO;
 }
 
-static BOOL S6WriteCleanAppSnapshot(UIInterfaceOrientation orient) {
+static BOOL S6WriteCleanAppSnapshot(UIInterfaceOrientation orient, BOOL asyncDiskWrite) {
     UIWindow *kw = [UIApplication sharedApplication].keyWindow;
     if (!kw || kw.bounds.size.width < 100.0f || kw.bounds.size.height < 100.0f) return NO;
     if (S6LayerContainsOpenGL(kw.layer, 0)) return NO;
@@ -2596,11 +2596,22 @@ static BOOL S6WriteCleanAppSnapshot(UIInterfaceOrientation orient) {
     }
 
     if (!img) return NO;
-    NSData *jpg = UIImageJPEGRepresentation(img, 0.90f);
-    if (!jpg || jpg.length == 0) return NO;
-
     NSString *fname = [NSString stringWithFormat:@"s6_snap_%@.jpg", bid];
     NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:fname];
+
+    if (asyncDiskWrite) {
+        // Offload JPEG encoding & disk write off main thread so quick flick-up has ZERO hitch!
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
+            NSData *jpg = UIImageJPEGRepresentation(img, 0.90f);
+            if (jpg && jpg.length > 0) {
+                [jpg writeToFile:path atomically:YES];
+            }
+        });
+        return YES;
+    }
+
+    NSData *jpg = UIImageJPEGRepresentation(img, 0.90f);
+    if (!jpg || jpg.length == 0) return NO;
     return [jpg writeToFile:path atomically:YES];
 }
 
@@ -2612,7 +2623,7 @@ static void S6AppRequestSnapDarwinCallback(CFNotificationCenterRef center,
     void (^work)(void) = ^{
         if ([UIApplication sharedApplication].applicationState != UIApplicationStateActive) return;
         UIInterfaceOrientation orient = [UIApplication sharedApplication].statusBarOrientation;
-        if (S6WriteCleanAppSnapshot(orient)) {
+        if (S6WriteCleanAppSnapshot(orient, NO)) {
             S6PostDarwin(kS6NotifyAppSnapReady);
         }
     };
@@ -2645,12 +2656,10 @@ static void S6AppRestoreDarwinCallback(CFNotificationCenterRef center,
 + (S6AppGestureController *)shared {
     if (!gAppGestureCtrl) {
         gAppGestureCtrl = [[S6AppGestureController alloc] init];
+        // Restore ONLY on DidEnterBackground (NOT WillResignActive, which fires on frame 0
+        // of Go-Home animation and caused a 1-frame snap-back jerk!)
         [[NSNotificationCenter defaultCenter] addObserver:gAppGestureCtrl
-                                                 selector:@selector(onAppWillResignOrBg)
-                                                     name:UIApplicationWillResignActiveNotification
-                                                   object:nil];
-        [[NSNotificationCenter defaultCenter] addObserver:gAppGestureCtrl
-                                                 selector:@selector(onAppWillResignOrBg)
+                                                 selector:@selector(onAppDidEnterBackground)
                                                      name:UIApplicationDidEnterBackgroundNotification
                                                    object:nil];
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
@@ -2669,7 +2678,7 @@ static void S6AppRestoreDarwinCallback(CFNotificationCenterRef center,
     return gAppGestureCtrl;
 }
 
-- (void)onAppWillResignOrBg {
+- (void)onAppDidEnterBackground {
     [self invalidateHoldTimer];
     self.tracking = NO;
     self.committed = NO;
@@ -2741,7 +2750,8 @@ static void S6AppRestoreDarwinCallback(CFNotificationCenterRef center,
 - (void)scheduleSilentRestore {
     NSUInteger tok = self.gestureToken;
     __weak S6AppGestureController *weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.26 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    // Wait 0.48s so iOS 6's ~0.35s exit-to-Home zoom finishes cleanly BEFORE restoring window!
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.48 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         S6AppGestureController *ss = weakSelf;
         if (ss && ss.gestureToken == tok) {
             [ss restoreWindowAnimated:NO];
@@ -2878,8 +2888,8 @@ static CGPoint S6PhysicalScreenPointForTouch(UITouch *t) {
             if (dy >= 14.0f || (absX >= 20.0f && absX > fabsf((float)dy) * 1.25f)) {
                 self.committed = YES;
                 self.dragMode = (dy >= 14.0f && dy >= absX * 0.85f) ? S6DragModeVertical : S6DragModeHorizontal;
-                // Capture clean UIWindow snapshot synchronously BEFORE shrinking (zero black border, zero AssistiveTouch!)
-                if (!S6WriteCleanAppSnapshot(self.dragOrientation)) {
+                // Capture clean UIWindow snapshot synchronously BEFORE shrinking (offload JPEG encoding to bg!)
+                if (!S6WriteCleanAppSnapshot(self.dragOrientation, YES)) {
                     S6PostCaptureForOrientation(self.dragOrientation);
                 }
                 S6PostShowBarForOrientation(self.dragOrientation);
@@ -2948,8 +2958,8 @@ static CGPoint S6PhysicalScreenPointForTouch(UITouch *t) {
 
         if (!wasCommitted) {
             // Catch ultra-fast flick up that jumped straight from Began -> Ended!
-            if (t.phase == UITouchPhaseEnded && dy >= 30.0f && dy > fabsf((float)dx) * 1.15f && avgVy >= 220.0f) {
-                if (!S6WriteCleanAppSnapshot(orient)) {
+            if (t.phase == UITouchPhaseEnded && dy >= 26.0f && dy > fabsf((float)dx) * 1.10f && avgVy >= 190.0f) {
+                if (!S6WriteCleanAppSnapshot(orient, YES)) {
                     S6PostCaptureForOrientation(orient);
                 }
                 [self cancelAppTouch:t event:event];
