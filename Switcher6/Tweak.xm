@@ -727,6 +727,20 @@ static void S6FluidAnimate(NSTimeInterval duration,
     [CATransaction commit];
 }
 
+static void S6GentleDismissAnimate(NSTimeInterval duration,
+                                   void (^animations)(void),
+                                   void (^completion)(BOOL finished)) {
+    [CATransaction begin];
+    [CATransaction setAnimationTimingFunction:
+        [CAMediaTimingFunction functionWithControlPoints:0.25f :0.65f :0.35f :1.0f]];
+    [UIView animateWithDuration:duration
+                          delay:0.0
+                        options:(UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState)
+                     animations:animations
+                     completion:completion];
+    [CATransaction commit];
+}
+
 static UIView *S6HomeContentView(void) {
     Class icCls = NSClassFromString(@"SBIconController");
     if (icCls && [icCls respondsToSelector:@selector(sharedInstance)]) {
@@ -960,8 +974,8 @@ static void S6PlayHomeReturnZoomAnimation(void) {
         self.lastKillPanTime = now;
         if (dt < 0.001) dt = 0.016;
         if (dt > 0.05) dt = 0.05;
-        // Cap max upward card speed (~680 pt/sec) so fast flicks glide smoothly instead of jumping.
-        CGFloat maxStep = (CGFloat)(dt * 680.0);
+        // Cap max upward card speed (~420 pt/sec) so even fast flicks glide softly and steadily.
+        CGFloat maxStep = (CGFloat)(dt * 420.0);
         CGFloat nextTy = self.currentKillTy;
         if (rawTy < nextTy) {
             nextTy = MAX(rawTy, nextTy - maxStep);
@@ -970,7 +984,7 @@ static void S6PlayHomeReturnZoomAnimation(void) {
         }
         self.currentKillTy = nextTy;
         self.transform = CGAffineTransformMakeTranslation(0.0f, nextTy);
-        CGFloat fade = 1.0f - MIN(0.75f, MAX(0.0f, (-nextTy - 40.0f) / 220.0f));
+        CGFloat fade = 1.0f - MIN(0.65f, MAX(0.0f, (-nextTy - 50.0f) / 260.0f));
         self.alpha = fade;
     } else if (pan.state == UIGestureRecognizerStateEnded || pan.state == UIGestureRecognizerStateCancelled) {
         CGFloat killThresh = (self.bounds.size.width > self.bounds.size.height) ? -58.0f : -82.0f;
@@ -1348,24 +1362,25 @@ static void S6PlayHomeReturnZoomAnimation(void) {
         [self.cardViews removeObjectAtIndex:removedIdx];
     }
 
-    CGFloat flyY = -(self.bounds.size.height);
+    CGFloat flyY = -(self.bounds.size.height * 0.96f);
     CGFloat remainingDist = fabsf((float)(flyY - card.currentKillTy));
     CGFloat fraction = MIN(1.0f, remainingDist / MAX(1.0f, self.bounds.size.height));
-    NSTimeInterval flyDuration = 0.24 + 0.14 * fraction;
-    S6FluidAnimate(flyDuration, ^{
-        card.transform = CGAffineTransformMakeTranslation(0.0f, flyY);
+    NSTimeInterval flyDuration = 0.38 + 0.16 * fraction;
+    S6GentleDismissAnimate(flyDuration, ^{
+        card.transform = CGAffineTransformConcat(CGAffineTransformMakeScale(0.94f, 0.94f),
+                                                 CGAffineTransformMakeTranslation(0.0f, flyY));
         card.alpha = 0.0f;
     }, ^(BOOL finished) {
         [card removeFromSuperview];
     });
 
-    // Defer app termination slightly so the fly-out & reflow animations commit with zero main-thread hitch.
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.16 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    // Defer app termination slightly so the gentle fly-out & reflow commit with zero main-thread hitch.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.26 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         S6KillBundleIdentifier(bid);
     });
 
-    // Reflow remaining cards with silky fluid motion
-    S6FluidAnimate(0.32, ^{
+    // Reflow remaining cards with gentle unhurried ease-out motion
+    S6GentleDismissAnimate(0.42, ^{
         for (NSUInteger i = 0; i < self.cardViews.count; i++) {
             S6CardView *c = [self.cardViews objectAtIndex:i];
             c.transform = CGAffineTransformIdentity;
