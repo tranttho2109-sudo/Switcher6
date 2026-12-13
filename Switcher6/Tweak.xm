@@ -791,6 +791,8 @@ static void S6PlayHomeReturnZoomAnimation(void) {
 @property (nonatomic, strong) UITapGestureRecognizer *tapGesture;
 @property (nonatomic, strong) UIPanGestureRecognizer *killPanGesture;
 @property (nonatomic, assign) BOOL isBeingKilled;
+@property (nonatomic, assign) CFTimeInterval lastKillPanTime;
+@property (nonatomic, assign) CGFloat currentKillTy;
 - (id)initWithFrame:(CGRect)frame bundleID:(NSString *)bundleID snapshot:(UIImage *)snapshot;
 - (void)applySnapshotImage:(UIImage *)snapshot animated:(BOOL)animated;
 @end
@@ -948,14 +950,27 @@ static void S6PlayHomeReturnZoomAnimation(void) {
     CGPoint tr = [pan translationInView:self.superview];
     CGPoint vel = [pan velocityInView:self.superview];
 
-    if (pan.state == UIGestureRecognizerStateChanged) {
-        CGFloat ty = tr.y;
-        if (ty > 0.0f) {
-            // Subtle rubber-band if dragged downward
-            ty = ty * 0.25f;
+    if (pan.state == UIGestureRecognizerStateBegan) {
+        self.lastKillPanTime = CACurrentMediaTime();
+        self.currentKillTy = 0.0f;
+    } else if (pan.state == UIGestureRecognizerStateChanged) {
+        CGFloat rawTy = (tr.y > 0.0f) ? (tr.y * 0.25f) : tr.y;
+        CFTimeInterval now = CACurrentMediaTime();
+        CFTimeInterval dt = now - self.lastKillPanTime;
+        self.lastKillPanTime = now;
+        if (dt < 0.001) dt = 0.016;
+        if (dt > 0.05) dt = 0.05;
+        // Cap max upward card speed (~680 pt/sec) so fast flicks glide smoothly instead of jumping.
+        CGFloat maxStep = (CGFloat)(dt * 680.0);
+        CGFloat nextTy = self.currentKillTy;
+        if (rawTy < nextTy) {
+            nextTy = MAX(rawTy, nextTy - maxStep);
+        } else {
+            nextTy = MIN(rawTy, nextTy + maxStep * 1.35f);
         }
-        self.transform = CGAffineTransformMakeTranslation(0.0f, ty);
-        CGFloat fade = 1.0f - MIN(0.75f, MAX(0.0f, (-ty - 40.0f) / 180.0f));
+        self.currentKillTy = nextTy;
+        self.transform = CGAffineTransformMakeTranslation(0.0f, nextTy);
+        CGFloat fade = 1.0f - MIN(0.75f, MAX(0.0f, (-nextTy - 40.0f) / 220.0f));
         self.alpha = fade;
     } else if (pan.state == UIGestureRecognizerStateEnded || pan.state == UIGestureRecognizerStateCancelled) {
         CGFloat killThresh = (self.bounds.size.width > self.bounds.size.height) ? -58.0f : -82.0f;
@@ -966,7 +981,8 @@ static void S6PlayHomeReturnZoomAnimation(void) {
                 [self.delegate cardViewSwipedToKill:self];
             }
         } else {
-            S6FluidAnimate(0.24, ^{
+            self.currentKillTy = 0.0f;
+            S6FluidAnimate(0.28, ^{
                 self.transform = CGAffineTransformIdentity;
                 self.alpha = 1.0f;
                 if (self.delegate && [self.delegate respondsToSelector:@selector(cardViewDidCancelKill:)]) {
@@ -988,7 +1004,6 @@ static void S6PlayHomeReturnZoomAnimation(void) {
 @property (nonatomic, strong) UIScrollView *cardsScrollView;
 @property (nonatomic, strong) NSMutableArray *cardViews;
 @property (nonatomic, strong) UILabel *emptyLabel;
-@property (nonatomic, strong) UIButton *clearAllButton;
 @property (nonatomic, strong) UITapGestureRecognizer *dismissTap;
 @property (nonatomic, copy) NSString *initialFrontBundleID;
 @property (nonatomic, assign) BOOL frontAppWasKilled;
@@ -1134,44 +1149,6 @@ static void S6PlayHomeReturnZoomAnimation(void) {
         self.emptyLabel.hidden = (self.cardViews.count > 0);
         self.emptyLabel.userInteractionEnabled = NO;
         [self addSubview:self.emptyLabel];
-
-        // 6. Liquid Glass "Clear All" Pill Button at bottom
-        CGFloat btnW = isLandscape ? 114.0f : 122.0f;
-        CGFloat btnH = isLandscape ? 30.0f : 34.0f;
-        CGFloat btnBottomPad = isLandscape ? 10.0f : 16.0f;
-        self.clearAllButton = [UIButton buttonWithType:UIButtonTypeCustom];
-        self.clearAllButton.frame = CGRectMake(floorf((float)((w - btnW) * 0.5f)), h - btnH - btnBottomPad, btnW, btnH);
-        self.clearAllButton.backgroundColor = [UIColor clearColor];
-        self.clearAllButton.layer.cornerRadius = btnH * 0.5f;
-        self.clearAllButton.layer.shadowColor = [UIColor blackColor].CGColor;
-        self.clearAllButton.layer.shadowOpacity = 0.28f;
-        self.clearAllButton.layer.shadowRadius = 8.0f;
-        self.clearAllButton.layer.shadowOffset = CGSizeMake(0.0f, 3.0f);
-        self.clearAllButton.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self.clearAllButton.bounds cornerRadius:btnH * 0.5f].CGPath;
-
-        CAGradientLayer *btnGrad = [CAGradientLayer layer];
-        btnGrad.frame = self.clearAllButton.bounds;
-        btnGrad.cornerRadius = btnH * 0.5f;
-        btnGrad.masksToBounds = YES;
-        btnGrad.colors = [NSArray arrayWithObjects:
-            (id)[UIColor colorWithRed:0.97f green:0.98f blue:1.00f alpha:0.36f].CGColor,
-            (id)[UIColor colorWithRed:0.90f green:0.93f blue:0.98f alpha:0.24f].CGColor,
-            nil];
-        btnGrad.borderColor = [UIColor colorWithWhite:1.0f alpha:0.55f].CGColor;
-        btnGrad.borderWidth = 1.0f;
-        [self.clearAllButton.layer insertSublayer:btnGrad atIndex:0];
-
-        UIFont *btnFont = [UIFont fontWithName:@"HelveticaNeue-Medium" size:13.5f];
-        if (!btnFont) btnFont = [UIFont boldSystemFontOfSize:13.5f];
-        [self.clearAllButton setTitle:@"Clear All" forState:UIControlStateNormal];
-        [self.clearAllButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-        [self.clearAllButton setTitleColor:[UIColor colorWithWhite:1.0f alpha:0.55f] forState:UIControlStateHighlighted];
-        self.clearAllButton.titleLabel.font = btnFont;
-        self.clearAllButton.titleLabel.shadowColor = [UIColor colorWithWhite:0.0f alpha:0.35f];
-        self.clearAllButton.titleLabel.shadowOffset = CGSizeMake(0.0f, 1.0f);
-        [self.clearAllButton addTarget:self action:@selector(onClearAllTapped) forControlEvents:UIControlEventTouchUpInside];
-        self.clearAllButton.hidden = (self.cardViews.count == 0);
-        [self addSubview:self.clearAllButton];
     }
     return self;
 }
@@ -1222,14 +1199,12 @@ static void S6PlayHomeReturnZoomAnimation(void) {
     }
     self.backdropImageView.alpha = 0.0f;
     self.backdropVeilView.alpha = 0.0f;
-    self.clearAllButton.alpha = 0.0f;
     self.cardsScrollView.alpha = 0.0f;
     self.cardsScrollView.transform = CGAffineTransformMakeScale(1.06f, 1.06f);
 
     S6FluidAnimate(0.28, ^{
         self.backdropImageView.alpha = 1.0f;
         self.backdropVeilView.alpha = 1.0f;
-        self.clearAllButton.alpha = 1.0f;
         self.cardsScrollView.alpha = 1.0f;
         self.cardsScrollView.transform = CGAffineTransformIdentity;
         if (transitionCard) {
@@ -1276,7 +1251,6 @@ static void S6PlayHomeReturnZoomAnimation(void) {
     S6FluidAnimate(0.24, ^{
         self.backdropImageView.alpha = 0.0f;
         self.backdropVeilView.alpha = 0.0f;
-        self.clearAllButton.alpha = 0.0f;
         self.cardsScrollView.alpha = 0.0f;
         self.cardsScrollView.transform = CGAffineTransformMakeScale(0.93f, 0.93f);
     }, ^(BOOL finished) {
@@ -1288,10 +1262,6 @@ static void S6PlayHomeReturnZoomAnimation(void) {
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
     if (gestureRecognizer == self.dismissTap) {
-        CGPoint pt = [touch locationInView:self];
-        if (!self.clearAllButton.hidden && CGRectContainsPoint(self.clearAllButton.frame, pt)) {
-            return NO;
-        }
         CGPoint scrollPt = [touch locationInView:self.cardsScrollView];
         for (S6CardView *card in self.cardViews) {
             if (CGRectContainsPoint(card.frame, scrollPt)) {
@@ -1350,7 +1320,6 @@ static void S6PlayHomeReturnZoomAnimation(void) {
         card.alpha = 0.0f;
         self.backdropImageView.alpha = 0.0f;
         self.backdropVeilView.alpha = 0.0f;
-        self.clearAllButton.alpha = 0.0f;
         for (S6CardView *other in self.cardViews) {
             if (other != card) other.alpha = 0.0f;
         }
@@ -1371,7 +1340,6 @@ static void S6PlayHomeReturnZoomAnimation(void) {
         self.frontAppWasKilled = YES;
     }
 
-    S6KillBundleIdentifier(bid);
     if (gSnapshotCache) [gSnapshotCache removeObjectForKey:bid];
     if (gSnapshotOrder) [gSnapshotOrder removeObject:bid];
 
@@ -1381,18 +1349,23 @@ static void S6PlayHomeReturnZoomAnimation(void) {
     }
 
     CGFloat flyY = -(self.bounds.size.height);
-    [UIView animateWithDuration:0.20
-                          delay:0.0
-                        options:UIViewAnimationOptionCurveEaseIn
-                     animations:^{
+    CGFloat remainingDist = fabsf((float)(flyY - card.currentKillTy));
+    CGFloat fraction = MIN(1.0f, remainingDist / MAX(1.0f, self.bounds.size.height));
+    NSTimeInterval flyDuration = 0.24 + 0.14 * fraction;
+    S6FluidAnimate(flyDuration, ^{
         card.transform = CGAffineTransformMakeTranslation(0.0f, flyY);
         card.alpha = 0.0f;
-    } completion:^(BOOL finished) {
+    }, ^(BOOL finished) {
         [card removeFromSuperview];
-    }];
+    });
+
+    // Defer app termination slightly so the fly-out & reflow animations commit with zero main-thread hitch.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.16 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        S6KillBundleIdentifier(bid);
+    });
 
     // Reflow remaining cards with silky fluid motion
-    S6FluidAnimate(0.28, ^{
+    S6FluidAnimate(0.32, ^{
         for (NSUInteger i = 0; i < self.cardViews.count; i++) {
             S6CardView *c = [self.cardViews objectAtIndex:i];
             c.transform = CGAffineTransformIdentity;
@@ -1407,7 +1380,6 @@ static void S6PlayHomeReturnZoomAnimation(void) {
         [self updateCardDepthTransforms];
     }, ^(BOOL finished) {
         if (self.cardViews.count == 0 && !self.isClosing) {
-            self.clearAllButton.hidden = YES;
             __weak S6SwitcherView *weakSelf = self;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 S6SwitcherView *ss = weakSelf;
@@ -1416,65 +1388,6 @@ static void S6PlayHomeReturnZoomAnimation(void) {
                 }
             });
         }
-    });
-}
-
-- (void)onClearAllTapped {
-    if (self.isClosing || self.cardViews.count == 0) return;
-    self.isClosing = YES;
-    self.userInteractionEnabled = NO;
-
-    NSArray *cardsCopy = [NSArray arrayWithArray:self.cardViews];
-    for (S6CardView *c in cardsCopy) {
-        c.isBeingKilled = YES;
-        if (self.initialFrontBundleID.length > 0 && [self.initialFrontBundleID isEqualToString:c.bundleID]) {
-            self.frontAppWasKilled = YES;
-        }
-        S6KillBundleIdentifier(c.bundleID);
-    }
-    if (gSnapshotCache) [gSnapshotCache removeAllObjects];
-    if (gSnapshotOrder) [gSnapshotOrder removeAllObjects];
-
-    CGFloat flyY = -(self.bounds.size.height);
-    NSUInteger n = cardsCopy.count;
-    for (NSUInteger i = 0; i < n; i++) {
-        S6CardView *c = [cardsCopy objectAtIndex:i];
-        NSTimeInterval stagger = MIN(0.18, (NSTimeInterval)i * 0.035);
-        [UIView animateWithDuration:0.22
-                              delay:stagger
-                            options:UIViewAnimationOptionCurveEaseIn
-                         animations:^{
-            c.transform = CGAffineTransformMakeTranslation(0.0f, flyY);
-            c.alpha = 0.0f;
-        } completion:nil];
-    }
-
-    // Only call S6GoToHomeScreen if the frontmost app wasn't already killed above
-    // (killing the frontmost app already exits to Home; extra clickedMenuButton opens Spotlight!)
-    if (self.initialFrontBundleID.length > 0 && !self.frontAppWasKilled) {
-        S6GoToHomeScreen();
-    }
-
-    __weak S6SwitcherView *weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.16 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        S6SwitcherView *ss = weakSelf;
-        if (!ss) return;
-        S6PlayHomeReturnZoomAnimation();
-        [UIView animateWithDuration:0.24
-                              delay:0.0
-                            options:UIViewAnimationOptionCurveEaseInOut
-                         animations:^{
-            ss.backdropImageView.alpha = 0.0f;
-            ss.backdropVeilView.alpha = 0.0f;
-            ss.clearAllButton.alpha = 0.0f;
-        } completion:^(BOOL finished) {
-            ss.backdropImageView.image = nil;
-            if (ss.onDidDismiss) {
-                void (^cb)(void) = ss.onDidDismiss;
-                ss.onDidDismiss = nil;
-                cb();
-            }
-        }];
     });
 }
 
