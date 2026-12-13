@@ -26,6 +26,35 @@ jobs:
           # 1. Clone Theos
           git clone --recursive --depth=1 https://github.com/theos/theos.git "$THEOS"
 
+          # 1b. Fix upstream Theos tab-indented Make assignments (e.g. LEGACYFLAGS in targets/_common/iphone.mk)
+          # GNU Make treats tab-indented lines after a rule (like before-*-all) as bash recipes -> Error 127.
+          python3 - << 'PYEOF'
+          import glob, os, re
+
+          theos = os.path.expanduser("~/theos")
+          pat = re.compile(r'^(\t+)([A-Za-z_][A-Za-z0-9_]*\s*(?::=|\?=|::=)|[A-Za-z_][A-Za-z0-9_]*\s+\+=)')
+
+          for path in sorted(glob.glob(os.path.join(theos, "makefiles/targets/_common/*.mk"))):
+              with open(path, "r", encoding="utf-8") as f:
+                  lines = f.readlines()
+              changed = []
+              new_lines = []
+              for idx, line in enumerate(lines, 1):
+                  m = pat.match(line)
+                  if m:
+                      fixed = ("  " * len(m.group(1))) + line[len(m.group(1)):]
+                      new_lines.append(fixed)
+                      changed.append((idx, line.rstrip("\n")))
+                  else:
+                      new_lines.append(line)
+              if changed:
+                  with open(path, "w", encoding="utf-8") as f:
+                      f.writelines(new_lines)
+                  print(f"Patched {len(changed)} tab-indented Make assignment(s) in {path}:")
+                  for idx, orig in changed:
+                      print(f"  L{idx}: {orig!r}")
+          PYEOF
+
           # 2. Download and extract official Linux iOS toolchain into $THEOS/toolchain/linux/iphone
           mkdir -p "$THEOS/toolchain" /tmp/tc_extract
           curl -fSL "https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-x86_64.tar.xz" -o /tmp/toolchain.tar.xz
