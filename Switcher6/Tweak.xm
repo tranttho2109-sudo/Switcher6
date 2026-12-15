@@ -1374,36 +1374,49 @@ static void S6PlayHomeReturnZoomAnimation(void) {
         [card removeFromSuperview];
     });
 
-    // Defer app termination slightly so the gentle fly-out & reflow commit with zero main-thread hitch.
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.26 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    BOOL isLastCard = (self.cardViews.count == 0);
+    BOOL isFrontApp = (self.initialFrontBundleID.length > 0 && [self.initialFrontBundleID isEqualToString:bid]);
+
+    // Terminate behind the solid blurred switcher backdrop BEFORE dismissing to Home so the killed app NEVER flashes!
+    NSTimeInterval killDelay = (isLastCard || isFrontApp) ? 0.14 : 0.26;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(killDelay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         S6KillBundleIdentifier(bid);
     });
 
-    // Reflow remaining cards with gentle unhurried ease-out motion
-    S6GentleDismissAnimate(0.42, ^{
-        for (NSUInteger i = 0; i < self.cardViews.count; i++) {
-            S6CardView *c = [self.cardViews objectAtIndex:i];
-            c.transform = CGAffineTransformIdentity;
-            CGFloat nx = self.sideInset + (CGFloat)i * self.cardStep;
-            c.frame = CGRectMake(nx, self.cardTopY, self.cardWidth, self.cardHeight);
-        }
-        [self updateScrollContentSize];
-        CGFloat maxOffX = MAX(0.0f, self.cardsScrollView.contentSize.width - self.bounds.size.width);
-        if (self.cardsScrollView.contentOffset.x > maxOffX) {
-            self.cardsScrollView.contentOffset = CGPointMake(maxOffX, 0.0f);
-        }
-        [self updateCardDepthTransforms];
-    }, ^(BOOL finished) {
-        if (self.cardViews.count == 0 && !self.isClosing) {
-            __weak S6SwitcherView *weakSelf = self;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                S6SwitcherView *ss = weakSelf;
-                if (ss && !ss.isClosing) {
-                    [ss dismissToHome:YES animated:YES completion:nil];
+    if (isLastCard) {
+        // Wait for both card glide-out AND foreground app termination behind the blur before fading to Home!
+        __weak S6SwitcherView *weakSelf = self;
+        NSTimeInterval dismissDelay = MAX(0.38, flyDuration - 0.04);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(dismissDelay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            S6SwitcherView *ss = weakSelf;
+            if (ss && !ss.isClosing) {
+                // Ensure foreground app is gone before fading out the blurred overlay
+                SBApplication *stillFront = S6FrontMostApplication();
+                if (stillFront) {
+                    NSString *stillID = [stillFront respondsToSelector:@selector(displayIdentifier)] ? [stillFront displayIdentifier] : nil;
+                    if (stillID.length > 0) S6KillBundleIdentifier(stillID);
+                    S6GoToHomeScreen();
                 }
-            });
-        }
-    });
+                [ss dismissToHome:YES animated:YES completion:nil];
+            }
+        });
+    } else {
+        // Reflow remaining cards with gentle unhurried ease-out motion
+        S6GentleDismissAnimate(0.42, ^{
+            for (NSUInteger i = 0; i < self.cardViews.count; i++) {
+                S6CardView *c = [self.cardViews objectAtIndex:i];
+                c.transform = CGAffineTransformIdentity;
+                CGFloat nx = self.sideInset + (CGFloat)i * self.cardStep;
+                c.frame = CGRectMake(nx, self.cardTopY, self.cardWidth, self.cardHeight);
+            }
+            [self updateScrollContentSize];
+            CGFloat maxOffX = MAX(0.0f, self.cardsScrollView.contentSize.width - self.bounds.size.width);
+            if (self.cardsScrollView.contentOffset.x > maxOffX) {
+                self.cardsScrollView.contentOffset = CGPointMake(maxOffX, 0.0f);
+            }
+            [self updateCardDepthTransforms];
+        }, nil);
+    }
 }
 
 @end
