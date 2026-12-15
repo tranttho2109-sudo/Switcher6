@@ -1378,16 +1378,19 @@ static void S6PlayHomeReturnZoomAnimation(void) {
     BOOL isFrontApp = (self.initialFrontBundleID.length > 0 && [self.initialFrontBundleID isEqualToString:bid]);
 
     // Terminate behind the solid blurred switcher backdrop BEFORE dismissing to Home so the killed app NEVER flashes!
-    NSTimeInterval killDelay = (isLastCard || isFrontApp) ? 0.14 : 0.26;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(killDelay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    // Use integer nanoseconds (no runtime double->int64_t cast -> avoids armv7 ___fixdfdi linker symbol).
+    int64_t killNs = (isLastCard || isFrontApp) ? 140000000LL : 260000000LL;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, killNs), dispatch_get_main_queue(), ^{
         S6KillBundleIdentifier(bid);
     });
 
     if (isLastCard) {
         // Wait for both card glide-out AND foreground app termination behind the blur before fading to Home!
         __weak S6SwitcherView *weakSelf = self;
-        NSTimeInterval dismissDelay = MAX(0.38, flyDuration - 0.04);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(dismissDelay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        int32_t dismissMs = (int32_t)((flyDuration - 0.04) * 1000.0);
+        if (dismissMs < 380) dismissMs = 380;
+        int64_t dismissNs = (int64_t)dismissMs * 1000000LL;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, dismissNs), dispatch_get_main_queue(), ^{
             S6SwitcherView *ss = weakSelf;
             if (ss && !ss.isClosing) {
                 // Ensure foreground app is gone before fading out the blurred overlay
